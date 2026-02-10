@@ -1,6 +1,7 @@
 package dynaward
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"log/slog"
@@ -136,7 +137,9 @@ func (o *Options) wrapServe(logger *slog.Logger, f cmdutil.Factory) (http.Handle
 		defer fc.Conn.RemoveStreams(dstream)
 
 		r2 := r.Clone(ctx)
-		_ = r2.Body.Close()
+		r2.Host = fmt.Sprintf("localhost:%d", fc.PodPort)
+		r2.URL.Host = r2.Host
+		r2.RequestURI = r2.URL.RequestURI()
 
 		if err := r2.Write(dstream); err != nil {
 			logger.Error("cannot write request to data stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
@@ -149,15 +152,28 @@ func (o *Options) wrapServe(logger *slog.Logger, f cmdutil.Factory) (http.Handle
 			return
 		}
 
-		n, err := io.Copy(w, dstream)
+		resp, err := http.ReadResponse(bufio.NewReader(dstream), r2)
 		if err != nil {
-			logger.Error("cannot copy response from data stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
-			http.Error(w, "cannot copy response from data stream: "+err.Error(), http.StatusInternalServerError)
+			logger.Error("cannot parse upstream response: "+err.Error(), "path", r.URL.Path, "host", r.Host)
+			http.Error(w, "bad gateway: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+
+		for key, vals := range resp.Header {
+			for _, val := range vals {
+				w.Header().Add(key, val)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+
+		n, err := io.Copy(w, resp.Body)
+		if err != nil {
+			logger.Error("cannot copy response body: "+err.Error(), "path", r.URL.Path, "host", r.Host)
 			return
 		}
 
-		logger.Info("ok", "response_length_bytes", n, "request_duration_seconds", time.Since(t0).Seconds())
-		return
+		logger.Info("ok", "response_status", resp.StatusCode, "response_length_bytes", n, "request_duration_seconds", time.Since(t0).Seconds())
 	}
 
 	return hnd, fwd.Close, nil

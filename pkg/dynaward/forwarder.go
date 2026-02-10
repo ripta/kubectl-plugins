@@ -139,7 +139,7 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 	}
 
 	if podPort == "" || podPort == "<nil>" {
-		return nil, fmt.Errorf("service %s in namepsace %s does not have port %s defined", svcName, nsName, portStr)
+		return nil, fmt.Errorf("service %s in namespace %s does not have port %s defined", svcName, nsName, portStr)
 	}
 
 	listOpts := metav1.ListOptions{
