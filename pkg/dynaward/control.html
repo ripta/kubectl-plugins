@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>kubectl-dynaward</title>
+<style>
+  body { font-family: ui-monospace, monospace; margin: 2em; background: #1a1a2e; color: #e0e0e0; }
+  h1 { color: #00d4ff; margin-bottom: 0.25em; }
+  h2 { color: #aaa; margin-top: 1.5em; }
+  .subtitle { color: #888; font-size: 0.9em; margin-bottom: 1em; }
+  table { border-collapse: collapse; width: 100%; margin: 1em 0; }
+  th, td { text-align: left; padding: 0.4em 0.8em; border: 1px solid #333; }
+  th { background: #16213e; color: #00d4ff; }
+  tr:nth-child(even) { background: rgba(15, 52, 96, 0.3); }
+  .healthy { color: #4ade80; }
+  .unhealthy { color: #f87171; }
+  .metrics { display: flex; flex-wrap: wrap; gap: 0.5em; margin: 1em 0; }
+  .metric { padding: 0.6em 1em; background: #16213e; border-radius: 4px; text-align: center; min-width: 100px; }
+  .metric-value { font-size: 1.4em; font-weight: bold; color: #00d4ff; }
+  .metric-label { font-size: 0.75em; color: #888; margin-top: 0.2em; }
+  #error { color: #f87171; display: none; margin: 1em 0; }
+  .actions button {
+    background: #dc2626; color: white; border: none; padding: 0.2em 0.6em;
+    cursor: pointer; font-family: inherit; font-size: 0.85em; border-radius: 2px;
+  }
+  .actions button:hover { background: #ef4444; }
+  .empty { color: #666; font-style: italic; }
+</style>
+</head>
+<body>
+<h1>kubectl-dynaward</h1>
+<div class="subtitle" id="uptime"></div>
+<div id="error"></div>
+<div class="metrics" id="metrics"></div>
+<h2>Connections</h2>
+<div id="connections"><span class="empty">Loading...</span></div>
+<script>
+async function refresh() {
+  try {
+    const resp = await fetch('/api/v1/status');
+    if (!resp.ok) throw new Error(resp.statusText);
+    const data = await resp.json();
+    document.getElementById('error').style.display = 'none';
+    renderUptime(data);
+    renderMetrics(data.metrics);
+    renderConnections(data.connections);
+  } catch (e) {
+    const el = document.getElementById('error');
+    el.textContent = 'Fetch error: ' + e.message;
+    el.style.display = 'block';
+  }
+}
+
+function renderUptime(data) {
+  document.getElementById('uptime').textContent =
+    'Listening on ' + data.listen_addr + ' \u2014 uptime ' + data.uptime;
+}
+
+function renderMetrics(m) {
+  const items = [
+    ['Requests', m.total_requests],
+    ['Errors', m.total_errors],
+    ['In-flight', m.active_requests],
+    ['Connections', m.connections_active],
+    ['Created', m.connections_created],
+    ['Reaped', m.connections_reaped],
+    ['Failed', m.connections_failed],
+  ];
+  document.getElementById('metrics').innerHTML = items.map(function(item) {
+    return '<div class="metric"><div class="metric-value">' + item[1] +
+      '</div><div class="metric-label">' + item[0] + '</div></div>';
+  }).join('');
+}
+
+function renderConnections(conns) {
+  if (!conns || conns.length === 0) {
+    document.getElementById('connections').innerHTML =
+      '<span class="empty">No active connections.</span>';
+    return;
+  }
+  var html = '<table><tr>' +
+    '<th>Host:Port</th><th>Namespace</th><th>Service</th><th>Pod</th>' +
+    '<th>Pod Port</th><th>Age</th><th>Idle</th><th>Health</th><th></th></tr>';
+  for (var i = 0; i < conns.length; i++) {
+    var c = conns[i];
+    var health = c.healthy
+      ? '<span class="healthy">\u2713 healthy</span>'
+      : '<span class="unhealthy">\u2717 dead</span>';
+    html += '<tr>' +
+      '<td>' + esc(c.hostport) + '</td>' +
+      '<td>' + esc(c.namespace) + '</td>' +
+      '<td>' + esc(c.service) + ':' + esc(c.service_port) + '</td>' +
+      '<td>' + esc(c.pod) + '</td>' +
+      '<td>' + c.pod_port + '</td>' +
+      '<td>' + esc(c.age) + '</td>' +
+      '<td>' + esc(c.idle) + '</td>' +
+      '<td>' + health + '</td>' +
+      '<td class="actions"><button onclick="evict(\'' + esc(c.hostport) + '\')">Evict</button></td>' +
+      '</tr>';
+  }
+  html += '</table>';
+  document.getElementById('connections').innerHTML = html;
+}
+
+function esc(s) {
+  var d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+async function evict(hostport) {
+  try {
+    var resp = await fetch('/api/v1/connections/' + hostport, { method: 'DELETE' });
+    if (resp.status === 204) {
+      refresh();
+    } else {
+      alert('Failed to evict: ' + resp.statusText);
+    }
+  } catch (e) {
+    alert('Error: ' + e.message);
+  }
+}
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

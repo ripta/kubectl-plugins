@@ -69,21 +69,6 @@ func (o *Options) Run(f cmdutil.Factory) error {
 	return err
 }
 
-func (o *Options) controlIndex(w http.ResponseWriter, r *http.Request) {
-	fwd := ExtractForwardPool(r)
-	fwd.mut.RLock()
-	defer fwd.mut.RUnlock()
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-
-	fmt.Fprintf(w, "<html><head><title>kubectl-dynaward</title></head><body><pre>\n")
-	fmt.Fprintf(w, "[ %d active port-forwards ]\n", len(fwd.cache))
-	for host, fc := range fwd.cache {
-		fmt.Fprintf(w, "%s -> %s/%s:%d\n", host, fc.Namespace, fc.PodName, fc.PodPort)
-	}
-	fmt.Fprintf(w, "</pre></body></html>\n")
-}
-
 func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.Factory) (http.HandlerFunc, func(), error) {
 	kc, err := f.KubernetesClientSet()
 	if err != nil {
@@ -102,14 +87,15 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 		ConnectTimeout: o.ConnectTimeout,
 		IdleTimeout:    o.IdleTimeout,
 		ConnectionTTL:  o.ConnectionTTL,
+		startTime:      time.Now(),
+		listenAddr:     o.Listen,
 		cache:          map[string]*ForwardConnection{},
 		ctx:            ctx,
 	}
 	go fwd.StartReaper()
 
 	ctrl := http.NewServeMux()
-	ctrl.HandleFunc("/", o.controlIndex)
-	ctrl.HandleFunc("/favicon.ico", http.NotFound)
+	registerControlRoutes(ctrl, fwd)
 
 	hnd := func(w http.ResponseWriter, r *http.Request) {
 		reqCtx := r.Context()
@@ -123,7 +109,7 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 		if r.Host == o.Listen {
 			if o.Control {
 				logger.Info("Received control request", "host", r.Host, "path", r.URL.Path)
-				ctrl.ServeHTTP(w, InjectForwardPool(r, fwd))
+				ctrl.ServeHTTP(w, r)
 			} else {
 				logger.Error("Received control request, but control endpoint disabled", "host", r.Host)
 				http.Error(w, "Control endpoint disabled", http.StatusForbidden)
@@ -131,9 +117,14 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 			return
 		}
 
+		fwd.Counters.TotalRequests.Add(1)
+		fwd.Counters.ActiveRequests.Add(1)
+		defer fwd.Counters.ActiveRequests.Add(-1)
+
 		logger.Info("Received proxy request", "path", r.URL.Path, "host", r.Host, "method", r.Method, "url", r.URL.String())
 
 		if r.Method == http.MethodConnect {
+			fwd.Counters.TotalErrors.Add(1)
 			logger.Error("This proxy does not support 'CONNECT' yet", "path", r.URL.Path, "host", r.Host)
 			http.Error(w, "This proxy does not support 'CONNECT' yet", http.StatusMethodNotAllowed)
 			return
@@ -141,6 +132,7 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 
 		fc, err := fwd.ConnectionFor(reqCtx, r.Host)
 		if err != nil {
+			fwd.Counters.TotalErrors.Add(1)
 			statusCode := forwardErrorStatusCode(err)
 			logger.Error("Error: "+err.Error(), "path", r.URL.Path, "host", r.Host, "status", statusCode)
 			http.Error(w, err.Error(), statusCode)
@@ -156,6 +148,7 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 
 		estream, err := fc.Conn.CreateStream(hdr)
 		if err != nil {
+			fwd.Counters.TotalErrors.Add(1)
 			logger.Error("cannot create error stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
 			http.Error(w, "cannot create error stream: "+err.Error(), http.StatusBadGateway)
 			return
@@ -166,6 +159,7 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 		hdr.Set(corev1.StreamType, corev1.StreamTypeData)
 		dstream, err := fc.Conn.CreateStream(hdr)
 		if err != nil {
+			fwd.Counters.TotalErrors.Add(1)
 			logger.Error("cannot create data stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
 			http.Error(w, "cannot create data stream: "+err.Error(), http.StatusBadGateway)
 			return
@@ -178,11 +172,13 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 		r2.RequestURI = r2.URL.RequestURI()
 
 		if err := r2.Write(dstream); err != nil {
+			fwd.Counters.TotalErrors.Add(1)
 			logger.Error("cannot write request to data stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
 			http.Error(w, "cannot write request to data stream: "+err.Error(), http.StatusBadGateway)
 			return
 		}
 		if err := dstream.Close(); err != nil {
+			fwd.Counters.TotalErrors.Add(1)
 			logger.Error("cannot close data stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
 			http.Error(w, "cannot close data stream: "+err.Error(), http.StatusBadGateway)
 			return
@@ -190,6 +186,7 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 
 		resp, err := http.ReadResponse(bufio.NewReader(dstream), r2)
 		if err != nil {
+			fwd.Counters.TotalErrors.Add(1)
 			logger.Error("cannot parse upstream response: "+err.Error(), "path", r.URL.Path, "host", r.Host)
 			http.Error(w, "bad gateway: "+err.Error(), http.StatusBadGateway)
 			return

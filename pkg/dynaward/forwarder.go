@@ -68,9 +68,12 @@ type ForwardPool struct {
 	IdleTimeout    time.Duration
 	ConnectionTTL  time.Duration
 
-	cache map[string]*ForwardConnection
-	mut   sync.RWMutex
-	ctx   context.Context
+	Counters   PoolCounters
+	startTime  time.Time
+	listenAddr string
+	cache      map[string]*ForwardConnection
+	mut        sync.RWMutex
+	ctx        context.Context
 }
 
 type forwardPoolContextKey struct{}
@@ -132,6 +135,7 @@ func (fwd *ForwardPool) reapConnections() {
 		if reap {
 			fc.Conn.Close()
 			delete(fwd.cache, hostport)
+			fwd.Counters.ConnectionsReaped.Add(1)
 		}
 	}
 }
@@ -178,9 +182,11 @@ func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*Fo
 
 	conn, err := fwd.newConnectionFor(dialCtx, hostport)
 	if err != nil {
+		fwd.Counters.ConnectionsFailed.Add(1)
 		return nil, err
 	}
 
+	fwd.Counters.ConnectionsCreated.Add(1)
 	fwd.cache[hostport] = conn
 	go fwd.monitorConnection(hostport, conn)
 	return conn, nil
