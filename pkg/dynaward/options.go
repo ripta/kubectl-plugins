@@ -33,6 +33,8 @@ func (o *Options) Bind(cmd *cobra.Command) {
 	cmd.PersistentFlags().BoolVarP(&o.Control, "control", "c", o.Control, "Enable control endpoint")
 	cmd.PersistentFlags().StringVarP(&o.Listen, "listen", "L", o.Listen, "Listen IP:port")
 
+	cmd.PersistentFlags().BoolVarP(&o.AllNamespaces, "all-namespaces", "A", o.AllNamespaces, "Allow forwarding to all namespaces")
+
 	cmd.PersistentFlags().DurationVar(&o.ConnectTimeout, "connect-timeout", o.ConnectTimeout, "Timeout for establishing new connections")
 	cmd.PersistentFlags().DurationVar(&o.RequestTimeout, "request-timeout", o.RequestTimeout, "Timeout for individual proxy requests")
 	cmd.PersistentFlags().DurationVar(&o.IdleTimeout, "idle-timeout", o.IdleTimeout, "Evict connections idle longer than this duration")

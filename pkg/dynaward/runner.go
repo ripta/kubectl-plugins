@@ -69,6 +69,16 @@ func (o *Options) Run(f cmdutil.Factory) error {
 	return err
 }
 
+// allowedNamespaces returns the namespace list to enforce on the pool.
+// Only restricts when the user explicitly passed -n; -A or default context
+// yields an empty list (allow all).
+func (o *Options) allowedNamespaces() []string {
+	if o.ExplicitNamespace {
+		return o.Namespaces
+	}
+	return nil
+}
+
 func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.Factory) (http.HandlerFunc, func(), error) {
 	kc, err := f.KubernetesClientSet()
 	if err != nil {
@@ -81,16 +91,17 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 	}
 
 	fwd := &ForwardPool{
-		Client:         kc,
-		Config:         rc,
-		Logger:         logger,
-		ConnectTimeout: o.ConnectTimeout,
-		IdleTimeout:    o.IdleTimeout,
-		ConnectionTTL:  o.ConnectionTTL,
-		startTime:      time.Now(),
-		listenAddr:     o.Listen,
-		cache:          map[string]*ForwardConnection{},
-		ctx:            ctx,
+		Client:            kc,
+		Config:            rc,
+		Logger:            logger,
+		ConnectTimeout:    o.ConnectTimeout,
+		IdleTimeout:       o.IdleTimeout,
+		ConnectionTTL:     o.ConnectionTTL,
+		AllowedNamespaces: o.allowedNamespaces(),
+		startTime:         time.Now(),
+		listenAddr:        o.Listen,
+		cache:             map[string]*ForwardConnection{},
+		ctx:               ctx,
 	}
 	go fwd.StartReaper()
 
@@ -124,9 +135,20 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 		logger.Info("Received proxy request", "path", r.URL.Path, "host", r.Host, "method", r.Method, "url", r.URL.String())
 
 		if r.Method == http.MethodConnect {
-			fwd.Counters.TotalErrors.Add(1)
-			logger.Error("This proxy does not support 'CONNECT' yet", "path", r.URL.Path, "host", r.Host)
-			http.Error(w, "This proxy does not support 'CONNECT' yet", http.StatusMethodNotAllowed)
+			fc, err := fwd.ConnectionFor(reqCtx, r.Host)
+			if err != nil {
+				fwd.Counters.TotalErrors.Add(1)
+				statusCode := forwardErrorStatusCode(err)
+				logger.Error("CONNECT error: "+err.Error(), "host", r.Host, "status", statusCode)
+				http.Error(w, err.Error(), statusCode)
+				return
+			}
+
+			logger.Info("CONNECT routing", "host", r.Host, "pod_namespace", fc.Namespace, "pod_name", fc.PodName, "pod_port", fc.PodPort)
+			if err := handleCONNECT(w, r, fc, logger); err != nil {
+				fwd.Counters.TotalErrors.Add(1)
+			}
+			logger.Info("CONNECT done", "host", r.Host, "request_duration_seconds", time.Since(t0).Seconds())
 			return
 		}
 
@@ -210,4 +232,62 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 	}
 
 	return hnd, fwd.Close, nil
+}
+
+// handleCONNECT implements the HTTP CONNECT method for tunneling through the
+// proxy. It creates an SPDY data stream to the target pod, hijacks the client
+// connection, and performs bidirectional byte copying.
+func handleCONNECT(w http.ResponseWriter, r *http.Request, fc *ForwardConnection, logger *slog.Logger) error {
+	hdr := http.Header{}
+	hdr.Set(corev1.StreamType, corev1.StreamTypeError)
+	hdr.Set(corev1.PortHeader, strconv.Itoa(fc.PodPort))
+	hdr.Set(corev1.PortForwardRequestIDHeader, string(uuid.NewUUID()))
+
+	estream, err := fc.Conn.CreateStream(hdr)
+	if err != nil {
+		logger.Error("CONNECT: cannot create error stream: "+err.Error(), "host", r.Host)
+		http.Error(w, "cannot create error stream: "+err.Error(), http.StatusBadGateway)
+		return err
+	}
+	_ = estream.Close()
+	defer fc.Conn.RemoveStreams(estream)
+
+	hdr.Set(corev1.StreamType, corev1.StreamTypeData)
+	dstream, err := fc.Conn.CreateStream(hdr)
+	if err != nil {
+		logger.Error("CONNECT: cannot create data stream: "+err.Error(), "host", r.Host)
+		http.Error(w, "cannot create data stream: "+err.Error(), http.StatusBadGateway)
+		return err
+	}
+	defer fc.Conn.RemoveStreams(dstream)
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		logger.Error("CONNECT: response writer does not support hijacking", "host", r.Host)
+		http.Error(w, "hijack not supported", http.StatusInternalServerError)
+		return fmt.Errorf("hijack not supported")
+	}
+
+	clientConn, clientBuf, err := hj.Hijack()
+	if err != nil {
+		logger.Error("CONNECT: cannot hijack connection: "+err.Error(), "host", r.Host)
+		return err
+	}
+	defer clientConn.Close()
+
+	fmt.Fprint(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+
+	done := make(chan struct{}, 2)
+	go func() {
+		io.Copy(dstream, clientBuf)
+		dstream.Close()
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(clientConn, dstream)
+		done <- struct{}{}
+	}()
+
+	<-done
+	return nil
 }

@@ -42,3 +42,13 @@ func forwardErrorStatusCode(err error) int {
 	}
 	return http.StatusInternalServerError
 }
+
+// isRetryableError returns true if the error is a ForwardError with a 5xx
+// status code, indicating a transient failure that may succeed on retry.
+func isRetryableError(err error) bool {
+	var fe *ForwardError
+	if errors.As(err, &fe) {
+		return fe.StatusCode >= 500
+	}
+	return false
+}

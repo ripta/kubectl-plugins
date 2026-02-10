@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,9 +65,10 @@ type ForwardPool struct {
 	Config *rest.Config
 	Logger *slog.Logger
 
-	ConnectTimeout time.Duration
-	IdleTimeout    time.Duration
-	ConnectionTTL  time.Duration
+	ConnectTimeout    time.Duration
+	IdleTimeout       time.Duration
+	ConnectionTTL     time.Duration
+	AllowedNamespaces []string
 
 	Counters   PoolCounters
 	startTime  time.Time
@@ -140,8 +142,14 @@ func (fwd *ForwardPool) reapConnections() {
 	}
 }
 
+// retryBackoffs defines the delays between retry attempts when creating a new
+// connection. The first attempt runs immediately; subsequent attempts wait for
+// the corresponding duration before retrying.
+var retryBackoffs = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
+
 // ConnectionFor finds an existing healthy connection to a pod, or creates one
-// if none exists or the cached connection is unhealthy.
+// if none exists or the cached connection is unhealthy. Transient (5xx)
+// failures are retried up to 3 times with exponential backoff.
 func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*ForwardConnection, error) {
 	// Fast path - read lock
 	fwd.mut.RLock()
@@ -180,16 +188,36 @@ func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*Fo
 		defer cancel()
 	}
 
-	conn, err := fwd.newConnectionFor(dialCtx, hostport)
-	if err != nil {
-		fwd.Counters.ConnectionsFailed.Add(1)
-		return nil, err
+	maxAttempts := len(retryBackoffs) + 1
+	var lastErr error
+	for attempt := range maxAttempts {
+		if attempt > 0 {
+			fwd.Logger.Debug("Retrying connection", "host:port", hostport, "attempt", attempt+1, "error", lastErr)
+			select {
+			case <-time.After(retryBackoffs[attempt-1]):
+			case <-dialCtx.Done():
+				fwd.Counters.ConnectionsFailed.Add(1)
+				return nil, lastErr
+			}
+		}
+
+		conn, err := fwd.newConnectionFor(dialCtx, hostport)
+		if err == nil {
+			fwd.Counters.ConnectionsCreated.Add(1)
+			fwd.cache[hostport] = conn
+			go fwd.monitorConnection(hostport, conn)
+			return conn, nil
+		}
+
+		lastErr = err
+		if !isRetryableError(err) {
+			fwd.Counters.ConnectionsFailed.Add(1)
+			return nil, err
+		}
 	}
 
-	fwd.Counters.ConnectionsCreated.Add(1)
-	fwd.cache[hostport] = conn
-	go fwd.monitorConnection(hostport, conn)
-	return conn, nil
+	fwd.Counters.ConnectionsFailed.Add(1)
+	return nil, lastErr
 }
 
 func (fwd *ForwardPool) monitorConnection(hostport string, conn *ForwardConnection) {
@@ -206,11 +234,25 @@ func (fwd *ForwardPool) monitorConnection(hostport string, conn *ForwardConnecti
 	}
 }
 
+// isNamespaceAllowed returns true if the given namespace is permitted by the
+// pool's AllowedNamespaces list. An empty list allows all namespaces.
+func (fwd *ForwardPool) isNamespaceAllowed(ns string) bool {
+	if len(fwd.AllowedNamespaces) == 0 {
+		return true
+	}
+	return slices.Contains(fwd.AllowedNamespaces, ns)
+}
+
 // newConnectionFor creates a new forwarding connection for a specific hostport.
 func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (*ForwardConnection, error) {
 	svcName, nsName, portStr, err := parseHost(hostport)
 	if err != nil {
 		return nil, NewForwardError(http.StatusBadRequest, "malformed host", err)
+	}
+
+	if !fwd.isNamespaceAllowed(nsName) {
+		return nil, NewForwardError(http.StatusForbidden,
+			fmt.Sprintf("namespace %q is not in the allowed list", nsName), nil)
 	}
 
 	fc := &ForwardConnection{
@@ -249,15 +291,7 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 		return nil, NewForwardError(http.StatusBadGateway, "cannot list pods", err)
 	}
 
-	var targetPod *corev1.Pod
-	for _, pod := range pl.Items {
-		if pod.Status.Phase != corev1.PodRunning {
-			continue
-		}
-		targetPod = &pod
-		break
-	}
-
+	targetPod := selectPod(pl.Items, fwd.Logger)
 	if targetPod == nil {
 		return nil, NewForwardError(http.StatusServiceUnavailable,
 			fmt.Sprintf("no healthy pod matching selector %q", listOpts.LabelSelector), nil)
@@ -298,6 +332,45 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 
 	fc.Conn = conn
 	return fc, nil
+}
+
+// selectPod picks the best pod from the list: prefers a Running+Ready pod,
+// falls back to Running-only if no pod passes readiness checks.
+func selectPod(pods []corev1.Pod, logger *slog.Logger) *corev1.Pod {
+	var readyPod, runningPod *corev1.Pod
+	for _, pod := range pods {
+		if pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		if runningPod == nil {
+			runningPod = &pod
+		}
+		if isPodReady(&pod) && readyPod == nil {
+			readyPod = &pod
+		}
+	}
+
+	if readyPod != nil {
+		return readyPod
+	}
+	if runningPod != nil {
+		logger.Warn("No ready pod found, falling back to running pod", "pod", runningPod.Name)
+	}
+	return runningPod
+}
+
+// isPodReady returns true if the pod is Running and has the PodReady condition
+// set to True.
+func isPodReady(pod *corev1.Pod) bool {
+	if pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 func parseHost(hostport string) (string, string, string, error) {
