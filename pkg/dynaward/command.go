@@ -1,6 +1,8 @@
 package dynaward
 
 import (
+	"time"
+
 	"github.com/spf13/cobra"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
@@ -9,9 +11,13 @@ import (
 
 func NewCommand(f cmdutil.Factory, s genericiooptions.IOStreams) *cobra.Command {
 	o := &Options{
-		IOStreams: s,
-		Listen:    "localhost:3128",
-		Verbosity: InfoVerbosityLevel,
+		IOStreams:       s,
+		Listen:         "localhost:3128",
+		Verbosity:      InfoVerbosityLevel,
+		ConnectTimeout: 10 * time.Second,
+		RequestTimeout: 120 * time.Second,
+		IdleTimeout:    5 * time.Minute,
+		ConnectionTTL:  30 * time.Minute,
 	}
 
 	cmd := &cobra.Command{

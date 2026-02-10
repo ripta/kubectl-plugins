@@ -2,12 +2,15 @@ package dynaward
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
 	"strconv"
-	"sync"
+	"syscall"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -25,7 +28,11 @@ func (o *Options) Run(f cmdutil.Factory) error {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(o.ErrOut, &sho))
-	handler, closer, err := o.wrapServe(logger, f)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	handler, closer, err := o.wrapServe(ctx, logger, f)
 	if err != nil {
 		return err
 	}
@@ -36,11 +43,30 @@ func (o *Options) Run(f cmdutil.Factory) error {
 		}
 	}()
 
+	srv := &http.Server{
+		Addr:    o.Listen,
+		Handler: handler,
+	}
+
+	go func() {
+		<-ctx.Done()
+		logger.Info("Shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("Shutdown error", "error", err)
+		}
+	}()
+
 	logger.Info("Listening", "addr", o.Listen)
 	if o.Control {
 		logger.Info("Control endpoint enabled at http://" + o.Listen + "/")
 	}
-	return http.ListenAndServe(o.Listen, handler)
+	err = srv.ListenAndServe()
+	if err == http.ErrServerClosed {
+		return nil
+	}
+	return err
 }
 
 func (o *Options) controlIndex(w http.ResponseWriter, r *http.Request) {
@@ -58,7 +84,7 @@ func (o *Options) controlIndex(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "</pre></body></html>\n")
 }
 
-func (o *Options) wrapServe(logger *slog.Logger, f cmdutil.Factory) (http.HandlerFunc, func(), error) {
+func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.Factory) (http.HandlerFunc, func(), error) {
 	kc, err := f.KubernetesClientSet()
 	if err != nil {
 		return nil, nil, err
@@ -70,19 +96,28 @@ func (o *Options) wrapServe(logger *slog.Logger, f cmdutil.Factory) (http.Handle
 	}
 
 	fwd := &ForwardPool{
-		Client: kc,
-		Config: rc,
-		Logger: logger,
-		cache:  map[string]*ForwardConnection{},
-		mut:    sync.RWMutex{},
+		Client:         kc,
+		Config:         rc,
+		Logger:         logger,
+		ConnectTimeout: o.ConnectTimeout,
+		IdleTimeout:    o.IdleTimeout,
+		ConnectionTTL:  o.ConnectionTTL,
+		cache:          map[string]*ForwardConnection{},
+		ctx:            ctx,
 	}
+	go fwd.StartReaper()
 
 	ctrl := http.NewServeMux()
 	ctrl.HandleFunc("/", o.controlIndex)
 	ctrl.HandleFunc("/favicon.ico", http.NotFound)
 
 	hnd := func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
+		reqCtx := r.Context()
+		if o.RequestTimeout > 0 {
+			var cancel context.CancelFunc
+			reqCtx, cancel = context.WithTimeout(reqCtx, o.RequestTimeout)
+			defer cancel()
+		}
 		t0 := time.Now()
 
 		if r.Host == o.Listen {
@@ -104,10 +139,11 @@ func (o *Options) wrapServe(logger *slog.Logger, f cmdutil.Factory) (http.Handle
 			return
 		}
 
-		fc, err := fwd.ConnectionFor(ctx, r.Host)
+		fc, err := fwd.ConnectionFor(reqCtx, r.Host)
 		if err != nil {
-			logger.Error("Error: "+err.Error(), "path", r.URL.Path, "host", r.Host)
-			http.Error(w, "Error: "+err.Error(), http.StatusInternalServerError)
+			statusCode := forwardErrorStatusCode(err)
+			logger.Error("Error: "+err.Error(), "path", r.URL.Path, "host", r.Host, "status", statusCode)
+			http.Error(w, err.Error(), statusCode)
 			return
 		}
 
@@ -121,7 +157,7 @@ func (o *Options) wrapServe(logger *slog.Logger, f cmdutil.Factory) (http.Handle
 		estream, err := fc.Conn.CreateStream(hdr)
 		if err != nil {
 			logger.Error("cannot create error stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
-			http.Error(w, "cannot create error stream: "+err.Error(), http.StatusInternalServerError)
+			http.Error(w, "cannot create error stream: "+err.Error(), http.StatusBadGateway)
 			return
 		}
 		_ = estream.Close()
@@ -131,24 +167,24 @@ func (o *Options) wrapServe(logger *slog.Logger, f cmdutil.Factory) (http.Handle
 		dstream, err := fc.Conn.CreateStream(hdr)
 		if err != nil {
 			logger.Error("cannot create data stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
-			http.Error(w, "cannot create data stream: "+err.Error(), http.StatusInternalServerError)
+			http.Error(w, "cannot create data stream: "+err.Error(), http.StatusBadGateway)
 			return
 		}
 		defer fc.Conn.RemoveStreams(dstream)
 
-		r2 := r.Clone(ctx)
+		r2 := r.Clone(reqCtx)
 		r2.Host = fmt.Sprintf("localhost:%d", fc.PodPort)
 		r2.URL.Host = r2.Host
 		r2.RequestURI = r2.URL.RequestURI()
 
 		if err := r2.Write(dstream); err != nil {
 			logger.Error("cannot write request to data stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
-			http.Error(w, "cannot write request to data stream: "+err.Error(), http.StatusInternalServerError)
+			http.Error(w, "cannot write request to data stream: "+err.Error(), http.StatusBadGateway)
 			return
 		}
 		if err := dstream.Close(); err != nil {
 			logger.Error("cannot close data stream: "+err.Error(), "path", r.URL.Path, "host", r.Host)
-			http.Error(w, "cannot close data stream: "+err.Error(), http.StatusInternalServerError)
+			http.Error(w, "cannot close data stream: "+err.Error(), http.StatusBadGateway)
 			return
 		}
 

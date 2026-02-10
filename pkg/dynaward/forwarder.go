@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +26,7 @@ type ForwardConnection struct {
 	Conn httpstream.Connection
 
 	StartTime   time.Time
+	lastUsedAt  atomic.Int64 // unix nanos
 	Namespace   string
 	ServiceName string
 	ServicePort string
@@ -33,13 +35,42 @@ type ForwardConnection struct {
 	PodPort     int
 }
 
+// Touch updates the last-used timestamp on this connection.
+func (fc *ForwardConnection) Touch() {
+	fc.lastUsedAt.Store(time.Now().UnixNano())
+}
+
+// LastUsedAt returns the time this connection was last used.
+func (fc *ForwardConnection) LastUsedAt() time.Time {
+	n := fc.lastUsedAt.Load()
+	if n == 0 {
+		return fc.StartTime
+	}
+	return time.Unix(0, n)
+}
+
+// IsHealthy returns true if the underlying SPDY connection is still open.
+func (fc *ForwardConnection) IsHealthy() bool {
+	select {
+	case <-fc.Conn.CloseChan():
+		return false
+	default:
+		return true
+	}
+}
+
 type ForwardPool struct {
 	Client *kubernetes.Clientset
 	Config *rest.Config
 	Logger *slog.Logger
 
+	ConnectTimeout time.Duration
+	IdleTimeout    time.Duration
+	ConnectionTTL  time.Duration
+
 	cache map[string]*ForwardConnection
 	mut   sync.RWMutex
+	ctx   context.Context
 }
 
 type forwardPoolContextKey struct{}
@@ -60,34 +91,92 @@ func (fwd *ForwardPool) Close() {
 		if err := fc.Conn.Close(); err != nil {
 			fwd.Logger.Error("closing connection", "error", err, "host:port", hostport)
 		}
+		delete(fwd.cache, hostport)
 	}
 }
 
-// ConnectionFor finds an existing connection to a pod, or creates it if one
-// didn't already exist.
+// StartReaper launches a background goroutine that evicts idle and expired
+// connections. It stops when the pool's context is cancelled.
+func (fwd *ForwardPool) StartReaper() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			fwd.reapConnections()
+		case <-fwd.ctx.Done():
+			return
+		}
+	}
+}
+
+func (fwd *ForwardPool) reapConnections() {
+	now := time.Now()
+	fwd.mut.Lock()
+	defer fwd.mut.Unlock()
+
+	for hostport, fc := range fwd.cache {
+		idle := now.Sub(fc.LastUsedAt())
+		age := now.Sub(fc.StartTime)
+
+		reap := false
+		if fwd.IdleTimeout > 0 && idle > fwd.IdleTimeout {
+			fwd.Logger.Info("Reaping idle connection", "host:port", hostport, "idle", idle.Round(time.Second))
+			reap = true
+		} else if fwd.ConnectionTTL > 0 && age > fwd.ConnectionTTL {
+			fwd.Logger.Info("Reaping expired connection", "host:port", hostport, "age", age.Round(time.Second))
+			reap = true
+		}
+
+		if reap {
+			fc.Conn.Close()
+			delete(fwd.cache, hostport)
+		}
+	}
+}
+
+// ConnectionFor finds an existing healthy connection to a pod, or creates one
+// if none exists or the cached connection is unhealthy.
 func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*ForwardConnection, error) {
 	// Fast path - read lock
 	fwd.mut.RLock()
 	conn, ok := fwd.cache[hostport]
 	fwd.mut.RUnlock()
-	if ok {
+	if ok && conn.IsHealthy() {
 		fwd.Logger.Debug("Reusing connection", "host:port", hostport)
+		conn.Touch()
 		return conn, nil
 	}
 
-	// Slow path - read/write lock
+	// Slow path - write lock
 	fwd.mut.Lock()
 	defer fwd.mut.Unlock()
 
 	// Recheck cache in case another goroutine got here first
 	conn, ok = fwd.cache[hostport]
 	if ok {
-		fwd.Logger.Debug("Reusing connection", "host:port", hostport)
-		return conn, nil
+		if conn.IsHealthy() {
+			fwd.Logger.Debug("Reusing connection", "host:port", hostport)
+			conn.Touch()
+			return conn, nil
+		}
+		// Evict unhealthy connection
+		fwd.Logger.Debug("Evicting unhealthy connection", "host:port", hostport)
+		conn.Conn.Close()
+		delete(fwd.cache, hostport)
 	}
 
 	fwd.Logger.Debug("Creating new connection", "host:port", hostport)
-	conn, err := fwd.newConnectionFor(ctx, hostport)
+
+	dialCtx := ctx
+	if fwd.ConnectTimeout > 0 {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(ctx, fwd.ConnectTimeout)
+		defer cancel()
+	}
+
+	conn, err := fwd.newConnectionFor(dialCtx, hostport)
 	if err != nil {
 		return nil, err
 	}
@@ -102,18 +191,20 @@ func (fwd *ForwardPool) monitorConnection(hostport string, conn *ForwardConnecti
 	case <-conn.Conn.CloseChan():
 		fwd.mut.Lock()
 		defer fwd.mut.Unlock()
-		delete(fwd.cache, hostport)
-
-		fwd.Logger.Debug("Connection closed", "host:port", fmt.Sprintf("%s.%s:%s", conn.ServiceName, conn.Namespace, conn.ServicePort))
-		return
+		// Only delete if this is still the same connection (may have been replaced)
+		if current, ok := fwd.cache[hostport]; ok && current == conn {
+			delete(fwd.cache, hostport)
+		}
+		fwd.Logger.Debug("Connection closed", "host:port", hostport)
+	case <-fwd.ctx.Done():
 	}
 }
 
-// newConnectionFor creates a new forwarding connection for a specific hostport
+// newConnectionFor creates a new forwarding connection for a specific hostport.
 func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (*ForwardConnection, error) {
 	svcName, nsName, portStr, err := parseHost(hostport)
 	if err != nil {
-		return nil, fmt.Errorf("malformed host: %w", err)
+		return nil, NewForwardError(http.StatusBadRequest, "malformed host", err)
 	}
 
 	fc := &ForwardConnection{
@@ -122,11 +213,12 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 		ServiceName: svcName,
 		ServicePort: portStr,
 	}
+	fc.Touch()
 
 	fwd.Logger.Debug("Find service", "service_name", svcName, "namespace", nsName, "port", portStr)
 	svc, err := fwd.Client.CoreV1().Services(nsName).Get(ctx, svcName, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("cannot find service: %w", err)
+		return nil, NewForwardError(http.StatusNotFound, fmt.Sprintf("cannot find service %s/%s", nsName, svcName), err)
 	}
 
 	podPort := ""
@@ -139,7 +231,8 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 	}
 
 	if podPort == "" || podPort == "<nil>" {
-		return nil, fmt.Errorf("service %s in namespace %s does not have port %s defined", svcName, nsName, portStr)
+		return nil, NewForwardError(http.StatusNotFound,
+			fmt.Sprintf("service %s in namespace %s does not have port %s defined", svcName, nsName, portStr), nil)
 	}
 
 	listOpts := metav1.ListOptions{
@@ -147,7 +240,7 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 	}
 	pl, err := fwd.Client.CoreV1().Pods(nsName).List(ctx, listOpts)
 	if err != nil {
-		return nil, fmt.Errorf("cannot list pods: %w", err)
+		return nil, NewForwardError(http.StatusBadGateway, "cannot list pods", err)
 	}
 
 	var targetPod *corev1.Pod
@@ -160,7 +253,8 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 	}
 
 	if targetPod == nil {
-		return nil, fmt.Errorf("did not find a healthy pod matching selector %q", listOpts.LabelSelector)
+		return nil, NewForwardError(http.StatusServiceUnavailable,
+			fmt.Sprintf("no healthy pod matching selector %q", listOpts.LabelSelector), nil)
 	}
 	fc.PodUID = string(targetPod.UID)
 	fc.PodName = targetPod.Name
@@ -174,22 +268,26 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 	}
 
 	if fc.PodPort == 0 {
-		return nil, fmt.Errorf("service %s in namespace %s has port %s defined, but does not map to a valid port on any pod matching the service's selectors", svcName, nsName, portStr)
+		return nil, NewForwardError(http.StatusBadGateway,
+			fmt.Sprintf("service %s in namespace %s has port %s defined, but does not map to a valid port on any pod matching the service's selectors", svcName, nsName, portStr), nil)
 	}
 
 	pfr := fwd.Client.RESTClient().Post().Prefix("api/v1").Namespace(targetPod.Namespace).Resource("pods").Name(targetPod.Name).SubResource("portforward")
 	rt, up, err := spdy.RoundTripperFor(fwd.Config)
 	if err != nil {
-		return nil, fmt.Errorf("cannot create roundtripper: %w", err)
+		return nil, NewForwardError(http.StatusBadGateway, "cannot create roundtripper", err)
 	}
 
 	hc := &http.Client{
 		Transport: rt,
 	}
+	if fwd.ConnectTimeout > 0 {
+		hc.Timeout = fwd.ConnectTimeout
+	}
 	sd := spdy.NewDialer(up, hc, "POST", pfr.URL())
 	conn, _, err := sd.Dial(portforward.PortForwardProtocolV1Name)
 	if err != nil {
-		return nil, fmt.Errorf("cannot dial %s: %w", pfr.URL().String(), err)
+		return nil, NewForwardError(http.StatusBadGateway, fmt.Sprintf("cannot dial %s", pfr.URL().String()), err)
 	}
 
 	fc.Conn = conn
