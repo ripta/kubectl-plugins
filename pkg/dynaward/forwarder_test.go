@@ -2,8 +2,12 @@ package dynaward
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,8 +46,6 @@ func (m *mockConnection) CloseChan() <-chan bool {
 func (m *mockConnection) SetIdleTimeout(timeout time.Duration) {}
 
 func (m *mockConnection) RemoveStreams(streams ...httpstream.Stream) {}
-
-// --- parseHost tests ---
 
 type parseHostTest struct {
 	name      string
@@ -124,8 +126,6 @@ func TestParseHost(t *testing.T) {
 	}
 }
 
-// --- isPodReady tests ---
-
 type isPodReadyTest struct {
 	name string
 	pod  corev1.Pod
@@ -195,8 +195,6 @@ func TestIsPodReady(t *testing.T) {
 		})
 	}
 }
-
-// --- selectPod tests ---
 
 type selectPodTest struct {
 	name    string
@@ -280,8 +278,6 @@ func TestSelectPod(t *testing.T) {
 	}
 }
 
-// --- isNamespaceAllowed tests ---
-
 type isNamespaceAllowedTest struct {
 	name    string
 	allowed []string
@@ -335,13 +331,10 @@ func TestIsNamespaceAllowed(t *testing.T) {
 	}
 }
 
-// --- ForwardConnection method tests ---
-
 func TestForwardConnection_TouchAndLastUsedAt(t *testing.T) {
 	start := time.Now()
 	fc := &ForwardConnection{StartTime: start}
 
-	// Before Touch, LastUsedAt returns StartTime
 	if got := fc.LastUsedAt(); got != start {
 		t.Errorf("LastUsedAt() before Touch = %v, want %v", got, start)
 	}
@@ -373,8 +366,6 @@ func TestForwardConnection_IsHealthy(t *testing.T) {
 		}
 	})
 }
-
-// --- allowedNamespaces tests ---
 
 type allowedNamespacesTest struct {
 	name string
@@ -431,8 +422,6 @@ func TestOptions_AllowedNamespaces(t *testing.T) {
 	}
 }
 
-// --- ForwardPool.EvictConnection tests (using mock) ---
-
 func TestForwardPool_EvictConnection(t *testing.T) {
 	conn := newMockConnection()
 	fwd := &ForwardPool{
@@ -466,4 +455,239 @@ func TestForwardPool_EvictConnection(t *testing.T) {
 			t.Error("expected false for non-existing connection")
 		}
 	})
+}
+
+func newTestPoolWithDial(dial func(ctx context.Context, hostport string) (*ForwardConnection, error)) *ForwardPool {
+	return &ForwardPool{
+		Logger:   slog.Default(),
+		cache:    map[string]*ForwardConnection{},
+		inflight: map[string]*inflightEntry{},
+		ctx:      context.Background(),
+		dialFunc: dial,
+	}
+}
+
+func TestConnectionFor_SameHostportCoalescing(t *testing.T) {
+	var callCount atomic.Int32
+	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+		callCount.Add(1)
+		// simulate slow creation
+		time.Sleep(50 * time.Millisecond)
+
+		return &ForwardConnection{
+			Conn:      newMockConnection(),
+			StartTime: time.Now(),
+		}, nil
+	}
+
+	fwd := newTestPoolWithDial(dial)
+	const N = 10
+	var wg sync.WaitGroup
+	conns := make([]*ForwardConnection, N)
+	errs := make([]error, N)
+
+	wg.Add(N)
+	for i := range N {
+		go func(idx int) {
+			defer wg.Done()
+			conns[idx], errs[idx] = fwd.ConnectionFor(context.Background(), "svc.ns.svc.cluster.local:80")
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("goroutine %d got error: %v", i, err)
+		}
+	}
+
+	if got := callCount.Load(); got != 1 {
+		t.Errorf("dial called %d times, want 1", got)
+	}
+
+	for i := 1; i < N; i++ {
+		if conns[i] != conns[0] {
+			t.Errorf("goroutine %d got different connection than goroutine 0", i)
+		}
+	}
+}
+
+func TestConnectionFor_DifferentHostportParallelism(t *testing.T) {
+	var muA, muB sync.Mutex
+	startedA := make(chan struct{})
+	startedB := make(chan struct{})
+
+	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+		switch hostport {
+		case "a.ns.svc.cluster.local:80":
+			close(startedA)
+
+			// Wait until B has also started, proving they run in parallel
+			select {
+			case <-startedB:
+			case <-time.After(2 * time.Second):
+				return nil, fmt.Errorf("timed out waiting for hostport-B to start")
+			}
+
+			muA.Lock()
+			defer muA.Unlock()
+		case "b.ns.svc.cluster.local:80":
+			close(startedB)
+
+			select {
+			case <-startedA:
+			case <-time.After(2 * time.Second):
+				return nil, fmt.Errorf("timed out waiting for hostport-A to start")
+			}
+
+			muB.Lock()
+			defer muB.Unlock()
+		}
+		return &ForwardConnection{
+			Conn:      newMockConnection(),
+			StartTime: time.Now(),
+		}, nil
+	}
+
+	fwd := newTestPoolWithDial(dial)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	var errA, errB error
+	go func() {
+		defer wg.Done()
+		_, errA = fwd.ConnectionFor(context.Background(), "a.ns.svc.cluster.local:80")
+	}()
+	go func() {
+		defer wg.Done()
+		_, errB = fwd.ConnectionFor(context.Background(), "b.ns.svc.cluster.local:80")
+	}()
+
+	wg.Wait()
+
+	if errA != nil {
+		t.Errorf("hostport A error: %v", errA)
+	}
+	if errB != nil {
+		t.Errorf("hostport B error: %v", errB)
+	}
+}
+
+func TestConnectionFor_NonRetryableErrorPropagation(t *testing.T) {
+	var callCount atomic.Int32
+	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+		callCount.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		return nil, NewForwardError(http.StatusNotFound, "service not found", nil)
+	}
+
+	fwd := newTestPoolWithDial(dial)
+	const N = 5
+	var wg sync.WaitGroup
+	errs := make([]error, N)
+
+	wg.Add(N)
+	for i := range N {
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = fwd.ConnectionFor(context.Background(), "missing.ns.svc.cluster.local:80")
+		}(i)
+	}
+	wg.Wait()
+
+	if got := callCount.Load(); got != 1 {
+		t.Errorf("dial called %d times, want 1", got)
+	}
+
+	for i, err := range errs {
+		if err == nil {
+			t.Errorf("goroutine %d: expected error, got nil", i)
+			continue
+		}
+		code := forwardErrorStatusCode(err)
+		if code != http.StatusNotFound {
+			t.Errorf("goroutine %d: status = %d, want 404", i, code)
+		}
+	}
+}
+
+func TestConnectionFor_RetryableErrorReCreation(t *testing.T) {
+	var callCount atomic.Int32
+	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+		n := callCount.Add(1)
+		if n == 1 {
+			time.Sleep(50 * time.Millisecond)
+			return nil, NewForwardError(http.StatusBadGateway, "upstream error", nil)
+		}
+
+		return &ForwardConnection{
+			Conn:      newMockConnection(),
+			StartTime: time.Now(),
+		}, nil
+	}
+
+	fwd := newTestPoolWithDial(dial)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	var conn1, conn2 *ForwardConnection
+	var err1, err2 error
+
+	go func() {
+		defer wg.Done()
+		conn1, err1 = fwd.ConnectionFor(context.Background(), "svc.ns.svc.cluster.local:80")
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		conn2, err2 = fwd.ConnectionFor(context.Background(), "svc.ns.svc.cluster.local:80")
+	}()
+
+	wg.Wait()
+
+	if err1 != nil {
+		t.Errorf("goroutine 1 error: %v", err1)
+	}
+	if err2 != nil {
+		t.Errorf("goroutine 2 error: %v", err2)
+	}
+	if conn1 == nil || conn2 == nil {
+		t.Fatal("expected non-nil connections")
+	}
+	if conn1 != conn2 {
+		t.Log("goroutines got different connection objects (acceptable if both succeeded)")
+	}
+}
+
+func TestConnectionFor_ContextCancellation(t *testing.T) {
+	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+		<-ctx.Done()
+		return nil, NewForwardError(http.StatusBadGateway, "context cancelled", ctx.Err())
+	}
+
+	fwd := newTestPoolWithDial(dial)
+
+	creatorCtx, creatorCancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		fwd.ConnectionFor(creatorCtx, "svc.ns.svc.cluster.local:80")
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	waiterCtx, waiterCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer waiterCancel()
+
+	_, err := fwd.ConnectionFor(waiterCtx, "svc.ns.svc.cluster.local:80")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("waiter error = %v, want context.DeadlineExceeded", err)
+	}
+
+	creatorCancel()
+	wg.Wait()
 }

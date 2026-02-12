@@ -60,6 +60,12 @@ func (fc *ForwardConnection) IsHealthy() bool {
 	}
 }
 
+// inflightEntry tracks an in-progress connection creation for a single hostport.
+type inflightEntry struct {
+	done chan struct{}
+	err  error // non-nil only for non-retryable errors; set before done is closed
+}
+
 type ForwardPool struct {
 	Client *kubernetes.Clientset
 	Config *rest.Config
@@ -74,8 +80,10 @@ type ForwardPool struct {
 	startTime  time.Time
 	listenAddr string
 	cache      map[string]*ForwardConnection
+	inflight   map[string]*inflightEntry
 	mut        sync.RWMutex
 	ctx        context.Context
+	dialFunc   func(ctx context.Context, hostport string) (*ForwardConnection, error)
 }
 
 type forwardPoolContextKey struct{}
@@ -148,44 +156,93 @@ func (fwd *ForwardPool) reapConnections() {
 var retryBackoffs = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
 
 // ConnectionFor finds an existing healthy connection to a pod, or creates one
-// if none exists or the cached connection is unhealthy. Transient (5xx)
-// failures are retried up to 3 times with exponential backoff.
+// if none exists or the cached connection is unhealthy. Concurrent callers for
+// the same hostport coalesce into a single creation attempt; callers for
+// different hostports proceed in parallel without blocking each other.
 func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*ForwardConnection, error) {
-	// Fast path - read lock
-	fwd.mut.RLock()
-	conn, ok := fwd.cache[hostport]
-	fwd.mut.RUnlock()
-	if ok && conn.IsHealthy() {
-		fwd.Logger.Debug("Reusing connection", "host:port", hostport)
-		conn.Touch()
-		return conn, nil
-	}
-
-	// Slow path - write lock
-	fwd.mut.Lock()
-	defer fwd.mut.Unlock()
-
-	// Recheck cache in case another goroutine got here first
-	conn, ok = fwd.cache[hostport]
-	if ok {
-		if conn.IsHealthy() {
+	for {
+		// Fast path — read lock
+		fwd.mut.RLock()
+		conn, ok := fwd.cache[hostport]
+		fwd.mut.RUnlock()
+		if ok && conn.IsHealthy() {
 			fwd.Logger.Debug("Reusing connection", "host:port", hostport)
 			conn.Touch()
 			return conn, nil
 		}
-		// Evict unhealthy connection
-		fwd.Logger.Debug("Evicting unhealthy connection", "host:port", hostport)
-		conn.Conn.Close()
-		delete(fwd.cache, hostport)
+
+		// Slow path — write lock for brief map operations only
+		fwd.mut.Lock()
+
+		// Recheck cache under write lock
+		conn, ok = fwd.cache[hostport]
+		if ok {
+			if conn.IsHealthy() {
+				fwd.mut.Unlock()
+				fwd.Logger.Debug("Reusing connection", "host:port", hostport)
+				conn.Touch()
+				return conn, nil
+			}
+			// Evict unhealthy connection
+			fwd.Logger.Debug("Evicting unhealthy connection", "host:port", hostport)
+			conn.Conn.Close()
+			delete(fwd.cache, hostport)
+		}
+
+		// Check if another goroutine is already creating this connection
+		if entry, ok := fwd.inflight[hostport]; ok {
+			fwd.mut.Unlock()
+			// Wait for the in-progress creation to finish or context cancellation
+			select {
+			case <-entry.done:
+				if entry.err != nil {
+					return nil, entry.err
+				}
+				// Creator succeeded or had a retryable failure; loop back to
+				// pick up the cached connection or become the new creator.
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		// We are the creator — register inflight entry and release the lock
+		entry := &inflightEntry{done: make(chan struct{})}
+		fwd.inflight[hostport] = entry
+		fwd.mut.Unlock()
+
+		fwd.Logger.Debug("Creating new connection", "host:port", hostport)
+		newConn, err := fwd.createWithRetries(ctx, hostport)
+
+		// Re-acquire lock for brief map updates
+		fwd.mut.Lock()
+		delete(fwd.inflight, hostport)
+		if err == nil {
+			fwd.cache[hostport] = newConn
+			go fwd.monitorConnection(hostport, newConn)
+		} else if !isRetryableError(err) {
+			entry.err = err
+		}
+		fwd.mut.Unlock()
+
+		close(entry.done) // wake all waiters
+		return newConn, err
 	}
+}
 
-	fwd.Logger.Debug("Creating new connection", "host:port", hostport)
-
+// createWithRetries attempts to create a new connection for the given hostport,
+// retrying transient (5xx) failures with exponential backoff.
+func (fwd *ForwardPool) createWithRetries(ctx context.Context, hostport string) (*ForwardConnection, error) {
 	dialCtx := ctx
 	if fwd.ConnectTimeout > 0 {
 		var cancel context.CancelFunc
 		dialCtx, cancel = context.WithTimeout(ctx, fwd.ConnectTimeout)
 		defer cancel()
+	}
+
+	dial := fwd.newConnectionFor
+	if fwd.dialFunc != nil {
+		dial = fwd.dialFunc
 	}
 
 	maxAttempts := len(retryBackoffs) + 1
@@ -201,11 +258,9 @@ func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*Fo
 			}
 		}
 
-		conn, err := fwd.newConnectionFor(dialCtx, hostport)
+		conn, err := dial(dialCtx, hostport)
 		if err == nil {
 			fwd.Counters.ConnectionsCreated.Add(1)
-			fwd.cache[hostport] = conn
-			go fwd.monitorConnection(hostport, conn)
 			return conn, nil
 		}
 

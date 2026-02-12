@@ -17,6 +17,7 @@ func newTestPool() *ForwardPool {
 		startTime:  time.Now().Add(-5 * time.Minute),
 		listenAddr: "localhost:3128",
 		cache:      map[string]*ForwardConnection{},
+		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
 	}
 }

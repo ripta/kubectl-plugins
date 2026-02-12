@@ -101,6 +101,7 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 		startTime:         time.Now(),
 		listenAddr:        o.Listen,
 		cache:             map[string]*ForwardConnection{},
+		inflight:          map[string]*inflightEntry{},
 		ctx:               ctx,
 	}
 	go fwd.StartReaper()
