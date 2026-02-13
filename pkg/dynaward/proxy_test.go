@@ -18,8 +18,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/httpstream"
 )
 
-// --- Mock infrastructure ---
-
 // mockStream implements httpstream.Stream backed by an io.Reader for reads
 // and an io.Writer for writes. This allows independent control over both
 // directions, which matches how SPDY streams behave.
@@ -122,8 +120,6 @@ func httpResponse(statusCode int, body string) []byte {
 		statusCode, http.StatusText(statusCode), len(body), body))
 }
 
-// --- createStreamPair tests ---
-
 func TestCreateStreamPair(t *testing.T) {
 	t.Run("happy path", func(t *testing.T) {
 		dataStream, _ := newBufferedStream(nil)
@@ -186,8 +182,6 @@ func TestCreateStreamPair(t *testing.T) {
 	})
 }
 
-// --- roundTrip tests ---
-
 func TestRoundTrip_HappyPath(t *testing.T) {
 	respData := httpResponse(200, "hello")
 	dataStream, writeBuf := newBufferedStream(respData)
@@ -203,10 +197,11 @@ func TestRoundTrip_HappyPath(t *testing.T) {
 	ph := &ProxyHandler{Logger: slog.Default()}
 
 	req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
-	resp, err := ph.roundTrip(context.Background(), fc, req)
+	resp, cleanup, err := ph.roundTrip(context.Background(), fc, req)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	defer cleanup()
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
@@ -297,7 +292,7 @@ func TestRoundTrip_Errors(t *testing.T) {
 			ph := &ProxyHandler{Logger: slog.Default()}
 
 			req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
-			_, err := ph.roundTrip(context.Background(), fc, req)
+			_, _, err := ph.roundTrip(context.Background(), fc, req)
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -308,10 +303,53 @@ func TestRoundTrip_Errors(t *testing.T) {
 	}
 }
 
-// --- ServeHTTP integration tests ---
+func TestRoundTrip_PostBodyForwarded(t *testing.T) {
+	respData := httpResponse(200, "ok")
+	dataStream, writeBuf := newBufferedStream(respData)
+
+	conn := newStreamingMockConnection(func(idx int, _ http.Header) (httpstream.Stream, error) {
+		if idx == 0 {
+			return newErrorStream(), nil
+		}
+		return dataStream, nil
+	})
+
+	fc := &ForwardConnection{Conn: conn, PodPort: 8080}
+	ph := &ProxyHandler{Logger: slog.Default()}
+
+	body := "field=value&other=123"
+	req := httptest.NewRequest("POST", "http://svc.ns.svc.cluster.local:8080/submit", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, cleanup, err := ph.roundTrip(context.Background(), fc, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer cleanup()
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		t.Errorf("status = %d, want 200", resp.StatusCode)
+	}
+
+	written := writeBuf.String()
+	parsedReq, err := http.ReadRequest(bufio.NewReader(strings.NewReader(written)))
+	if err != nil {
+		t.Fatalf("cannot parse written request: %v", err)
+	}
+	defer parsedReq.Body.Close()
+
+	gotBody, _ := io.ReadAll(parsedReq.Body)
+	if string(gotBody) != body {
+		t.Errorf("forwarded body = %q, want %q", string(gotBody), body)
+	}
+
+	if parsedReq.Method != "POST" {
+		t.Errorf("forwarded method = %q, want POST", parsedReq.Method)
+	}
+}
 
 // proxyStreamCreateFn returns a createFn for streamingMockConnection that
-// provides a no-op error stream and a data stream pre-loaded with respData.
 func proxyStreamCreateFn(respData []byte) func(int, http.Header) (httpstream.Stream, error) {
 	return func(idx int, _ http.Header) (httpstream.Stream, error) {
 		if idx == 0 {
@@ -490,7 +528,6 @@ func TestServeHTTP_ControlRouting(t *testing.T) {
 		w := httptest.NewRecorder()
 		ph.ServeHTTP(w, req)
 
-		// Should go through proxy path, not control path
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("status = %d, want 400 (proxy error, not control route)", w.Code)
 		}
@@ -572,8 +609,6 @@ func TestServeHTTP_Counters(t *testing.T) {
 	})
 }
 
-// --- CONNECT tunnel tests ---
-
 // duplexMockStream is a mockStream with explicit Read/Write methods (not
 // embedded interfaces) to prevent io.Copy from discovering WriteTo/ReadFrom
 // optimizations on the underlying pipe types.
@@ -601,6 +636,7 @@ func (s *duplexMockStream) Identifier() uint32   { return s.id }
 
 func TestServeHTTP_CONNECT(t *testing.T) {
 	// Pipes for bidirectional data flow through the CONNECT tunnel.
+	//
 	// upstream → client: test writes to upstreamW, proxy reads from dataStream, writes to TCP
 	// client → upstream: test writes to TCP, proxy reads from clientBuf, writes to dataStream (downstreamW)
 	upstreamR, upstreamW := io.Pipe()
@@ -628,7 +664,6 @@ func TestServeHTTP_CONNECT(t *testing.T) {
 	srv := httptest.NewServer(ph)
 	defer srv.Close()
 
-	// Open raw TCP connection to the test server.
 	tcpConn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -636,11 +671,8 @@ func TestServeHTTP_CONNECT(t *testing.T) {
 	defer tcpConn.Close()
 	tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	// Send CONNECT request.
 	fmt.Fprintf(tcpConn, "CONNECT svc.ns.svc.cluster.local:8080 HTTP/1.1\r\nHost: svc.ns.svc.cluster.local:8080\r\n\r\n")
 
-	// Read the 200 Connection Established response line-by-line to avoid
-	// http.ReadResponse trying to read a body.
 	br := bufio.NewReader(tcpConn)
 	statusLine, err := br.ReadString('\n')
 	if err != nil {
@@ -649,15 +681,13 @@ func TestServeHTTP_CONNECT(t *testing.T) {
 	if !strings.HasPrefix(statusLine, "HTTP/1.1 200") {
 		t.Fatalf("status = %q, want HTTP/1.1 200", strings.TrimSpace(statusLine))
 	}
-	// Read the trailing empty line.
+
 	if line, err := br.ReadString('\n'); err != nil {
 		t.Fatalf("read header terminator: %v", err)
 	} else if strings.TrimSpace(line) != "" {
 		t.Fatalf("expected empty line, got %q", line)
 	}
 
-	// Test upstream → client: inject data on the upstream side and read it
-	// from the TCP connection.
 	upstreamW.Write([]byte("from-upstream"))
 
 	buf := make([]byte, 64)
@@ -699,12 +729,73 @@ func TestServeHTTP_CONNECT(t *testing.T) {
 		t.Fatal("timeout waiting for client→upstream data")
 	}
 
-	// Close the upstream writer to let the proxy's upstream→client goroutine
-	// finish, which allows the handler to return cleanly.
 	upstreamW.Close()
 }
 
-// --- Timeout test ---
+func TestServeHTTP_CONNECT_Cleanup(t *testing.T) {
+	upstreamR, upstreamW := io.Pipe()
+	downstreamR, downstreamW := io.Pipe()
+
+	dataStream := &duplexMockStream{
+		reader:  upstreamR,
+		writer:  downstreamW,
+		headers: http.Header{},
+		closeFn: func() error {
+			upstreamR.Close()
+			downstreamW.Close()
+			return nil
+		},
+	}
+
+	conn := newStreamingMockConnection(func(idx int, _ http.Header) (httpstream.Stream, error) {
+		if idx == 0 {
+			return newErrorStream(), nil
+		}
+		return dataStream, nil
+	})
+
+	ph := newCachedProxyHandler(conn, 8080)
+	srv := httptest.NewServer(ph)
+	defer srv.Close()
+
+	tcpConn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+
+	fmt.Fprintf(tcpConn, "CONNECT svc.ns.svc.cluster.local:8080 HTTP/1.1\r\nHost: svc.ns.svc.cluster.local:8080\r\n\r\n")
+
+	br := bufio.NewReader(tcpConn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if !strings.HasPrefix(statusLine, "HTTP/1.1 200") {
+		t.Fatalf("status = %q, want 200", strings.TrimSpace(statusLine))
+	}
+	br.ReadString('\n')
+
+	upstreamW.Close()
+	tcpConn.Close()
+	io.Copy(io.Discard, downstreamR)
+
+	deadline := time.After(5 * time.Second)
+	for {
+		conn.mu.Lock()
+		removed := len(conn.removed)
+		conn.mu.Unlock()
+		if removed >= 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			conn.mu.Lock()
+			t.Fatalf("RemoveStreams called %d times, want >= 2 (error + data)", len(conn.removed))
+			conn.mu.Unlock()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
 
 func TestServeHTTP_RequestTimeout(t *testing.T) {
 	pool := &ForwardPool{
@@ -715,7 +806,6 @@ func TestServeHTTP_RequestTimeout(t *testing.T) {
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
 		dialFunc: func(ctx context.Context, _ string) (*ForwardConnection, error) {
-			// Block until the request timeout cancels the context.
 			select {
 			case <-ctx.Done():
 				return nil, NewForwardError(http.StatusBadGateway, "dial timeout", ctx.Err())

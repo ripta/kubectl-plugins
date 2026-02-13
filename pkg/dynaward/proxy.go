@@ -128,13 +128,14 @@ func (ph *ProxyHandler) serveProxy(w http.ResponseWriter, r *http.Request, ctx c
 
 	ph.Logger.Info("Routing", "host", r.Host, "pod_namespace", fc.Namespace, "pod_name", fc.PodName, "pod_port", fc.PodPort)
 
-	resp, err := ph.roundTrip(ctx, fc, r)
+	resp, cleanup, err := ph.roundTrip(ctx, fc, r)
 	if err != nil {
 		ph.Pool.Counters.TotalErrors.Add(1)
 		ph.Logger.Error(err.Error(), "path", r.URL.Path, "host", r.Host)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	defer cleanup()
 	defer resp.Body.Close()
 
 	for key, vals := range resp.Header {
@@ -155,14 +156,14 @@ func (ph *ProxyHandler) serveProxy(w http.ResponseWriter, r *http.Request, ctx c
 
 // roundTrip performs a single HTTP round-trip over the SPDY port-forward
 // connection. It creates a stream pair, writes the request to the data stream,
-// and reads the response. The returned *http.Response must be closed by the
-// caller.
-func (ph *ProxyHandler) roundTrip(ctx context.Context, fc *ForwardConnection, r *http.Request) (*http.Response, error) {
+// and reads the response headers. The returned *http.Response body reads from
+// the underlying stream, so the caller must defer the cleanup function to
+// release the stream pair only after the body has been fully consumed.
+func (ph *ProxyHandler) roundTrip(ctx context.Context, fc *ForwardConnection, r *http.Request) (*http.Response, func(), error) {
 	sp, err := createStreamPair(fc.Conn, fc.PodPort)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer sp.Close()
 
 	r2 := r.Clone(ctx)
 	r2.Host = fmt.Sprintf("localhost:%d", fc.PodPort)
@@ -170,18 +171,21 @@ func (ph *ProxyHandler) roundTrip(ctx context.Context, fc *ForwardConnection, r 
 	r2.RequestURI = r2.URL.RequestURI()
 
 	if err := r2.Write(sp.Data); err != nil {
-		return nil, fmt.Errorf("cannot write request to data stream: %w", err)
+		sp.Close()
+		return nil, nil, fmt.Errorf("cannot write request to data stream: %w", err)
 	}
 	if err := sp.Data.Close(); err != nil {
-		return nil, fmt.Errorf("cannot close data stream: %w", err)
+		sp.Close()
+		return nil, nil, fmt.Errorf("cannot close data stream: %w", err)
 	}
 
 	resp, err := http.ReadResponse(bufio.NewReader(sp.Data), r2)
 	if err != nil {
-		return nil, fmt.Errorf("bad gateway: %w", err)
+		sp.Close()
+		return nil, nil, fmt.Errorf("bad gateway: %w", err)
 	}
 
-	return resp, nil
+	return resp, sp.Close, nil
 }
 
 // serveCONNECT handles HTTP CONNECT requests by creating an SPDY data stream
@@ -237,6 +241,8 @@ func (ph *ProxyHandler) serveCONNECT(w http.ResponseWriter, r *http.Request, ctx
 		done <- struct{}{}
 	}()
 
+	// XXX(ripta): wait for both directions to drain before cleanup runs.
+	<-done
 	<-done
 	ph.Logger.Info("CONNECT done", "host", r.Host, "request_duration_seconds", time.Since(t0).Seconds())
 }
