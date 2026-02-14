@@ -1,7 +1,6 @@
 package dynaward
 
 import (
-	"sync/atomic"
 	"time"
 )
 
@@ -40,17 +39,6 @@ type RequestMetrics struct {
 	ConnectionsCreated int64 `json:"connections_created"`
 	ConnectionsReaped  int64 `json:"connections_reaped"`
 	ConnectionsFailed  int64 `json:"connections_failed"`
-}
-
-// PoolCounters holds atomic counters incremented throughout the pool and
-// handler lifecycle. Use ForwardPool.Metrics() to read a consistent snapshot.
-type PoolCounters struct {
-	TotalRequests      atomic.Int64
-	TotalErrors        atomic.Int64
-	ActiveRequests     atomic.Int64
-	ConnectionsCreated atomic.Int64
-	ConnectionsReaped  atomic.Int64
-	ConnectionsFailed  atomic.Int64
 }
 
 // Status returns a full snapshot of the pool state.
@@ -96,13 +84,13 @@ func (fwd *ForwardPool) Metrics() RequestMetrics {
 	fwd.mut.RUnlock()
 
 	return RequestMetrics{
-		TotalRequests:      fwd.Counters.TotalRequests.Load(),
-		TotalErrors:        fwd.Counters.TotalErrors.Load(),
-		ActiveRequests:     fwd.Counters.ActiveRequests.Load(),
+		TotalRequests:      int64(counterValue(requestsTotal)),
+		TotalErrors:        int64(counterValue(errorsTotal)),
+		ActiveRequests:     int64(gaugeValue(activeRequests)),
 		ConnectionsActive:  active,
-		ConnectionsCreated: fwd.Counters.ConnectionsCreated.Load(),
-		ConnectionsReaped:  fwd.Counters.ConnectionsReaped.Load(),
-		ConnectionsFailed:  fwd.Counters.ConnectionsFailed.Load(),
+		ConnectionsCreated: int64(counterValue(connectionsCreatedTotal)),
+		ConnectionsReaped:  int64(counterValue(connectionsReapedTotal)),
+		ConnectionsFailed:  int64(counterValue(connectionsFailedTotal)),
 	}
 }
 
