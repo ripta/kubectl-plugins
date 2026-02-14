@@ -31,6 +31,16 @@ var (
 		Name: "dynaward_connections_failed_total",
 		Help: "Total SPDY connection attempts that failed.",
 	})
+	requestDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "dynaward_request_duration_seconds",
+		Help:    "Histogram of proxy request durations in seconds.",
+		Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 5, 30},
+	})
+	responseSize = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "dynaward_response_size_bytes",
+		Help:    "Histogram of proxy response sizes in bytes.",
+		Buckets: []float64{100, 1000, 10000, 100000, 1e6, 1e7, 1e8},
+	})
 )
 
 // registerConnectionsActiveGauge registers a GaugeFunc that reads len(cache)

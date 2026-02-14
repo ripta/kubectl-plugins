@@ -159,6 +159,11 @@ func (ph *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestsTotal.Inc()
 	activeRequests.Inc()
 	defer activeRequests.Dec()
+	defer func() {
+		duration := time.Since(ri.startTime).Seconds()
+		requestDuration.Observe(duration)
+		responseSize.Observe(float64(rec.bytesWritten + ri.bytesSent))
+	}()
 
 	ph.Logger.Debug("Received proxy request", "path", r.URL.Path, "host", r.Host, "method", r.Method, "url", r.URL.String())
 

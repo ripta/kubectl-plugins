@@ -268,6 +268,8 @@ func TestControlAPI_Prometheus(t *testing.T) {
 		"dynaward_connections_created_total",
 		"dynaward_connections_reaped_total",
 		"dynaward_connections_failed_total",
+		"dynaward_request_duration_seconds",
+		"dynaward_response_size_bytes",
 	} {
 		if !strings.Contains(body, "# TYPE "+name) {
 			t.Errorf("missing TYPE header for %s", name)
