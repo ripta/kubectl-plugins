@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -25,6 +26,59 @@ type ProxyHandler struct {
 	ControlMux     *http.ServeMux
 	ControlAddr    string
 	ControlEnabled bool
+}
+
+// responseRecorder wraps an http.ResponseWriter to capture the status code
+// and total bytes written, so the access log can report them after the handler
+// completes.
+type responseRecorder struct {
+	http.ResponseWriter
+	statusCode   int
+	bytesWritten int64
+	wroteHeader  bool
+}
+
+func newResponseRecorder(w http.ResponseWriter) *responseRecorder {
+	return &responseRecorder{ResponseWriter: w, statusCode: 200}
+}
+
+func (rec *responseRecorder) WriteHeader(code int) {
+	if rec.wroteHeader {
+		return
+	}
+	rec.wroteHeader = true
+	rec.statusCode = code
+	rec.ResponseWriter.WriteHeader(code)
+}
+
+func (rec *responseRecorder) Write(b []byte) (int, error) {
+	if !rec.wroteHeader {
+		rec.WriteHeader(200)
+	}
+	n, err := rec.ResponseWriter.Write(b)
+	rec.bytesWritten += int64(n)
+	return n, err
+}
+
+// Hijack delegates to the underlying ResponseWriter if it supports hijacking.
+func (rec *responseRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if hj, ok := rec.ResponseWriter.(http.Hijacker); ok {
+		return hj.Hijack()
+	}
+	return nil, nil, fmt.Errorf("underlying ResponseWriter does not implement http.Hijacker")
+}
+
+// requestInfo holds per-request metadata populated during handling and read
+// by the deferred access log.
+type requestInfo struct {
+	startTime    time.Time
+	podName      string
+	podNamespace string
+	podPort      int
+	connReused   bool
+	err          error
+	bytesSent   int64 // CONNECT only: upstream → client
+	bytesRecv   int64 // CONNECT only: client → upstream
 }
 
 // streamPair holds the error and data SPDY streams created for a single
@@ -86,15 +140,18 @@ func (ph *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reqCtx, cancel = context.WithTimeout(reqCtx, ph.RequestTimeout)
 		defer cancel()
 	}
-	t0 := time.Now()
+
+	rec := newResponseRecorder(w)
+	ri := &requestInfo{startTime: time.Now()}
+	defer ph.emitAccessLog(r, rec, ri)
 
 	if r.Host == ph.ControlAddr {
 		if ph.ControlEnabled {
-			ph.Logger.Info("Received control request", "host", r.Host, "path", r.URL.Path)
-			ph.ControlMux.ServeHTTP(w, r)
+			ph.Logger.Debug("Received control request", "host", r.Host, "path", r.URL.Path)
+			ph.ControlMux.ServeHTTP(rec, r)
 		} else {
-			ph.Logger.Error("Received control request, but control endpoint disabled", "host", r.Host)
-			http.Error(w, "Control endpoint disabled", http.StatusForbidden)
+			ph.Logger.Error("Control endpoint disabled", "host", r.Host)
+			http.Error(rec, "Control endpoint disabled", http.StatusForbidden)
 		}
 		return
 	}
@@ -103,36 +160,43 @@ func (ph *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ph.Pool.Counters.ActiveRequests.Add(1)
 	defer ph.Pool.Counters.ActiveRequests.Add(-1)
 
-	ph.Logger.Info("Received proxy request", "path", r.URL.Path, "host", r.Host, "method", r.Method, "url", r.URL.String())
+	ph.Logger.Debug("Received proxy request", "path", r.URL.Path, "host", r.Host, "method", r.Method, "url", r.URL.String())
 
 	if r.Method == http.MethodConnect {
-		ph.serveCONNECT(w, r, reqCtx, t0)
+		ph.serveCONNECT(rec, r, reqCtx, ri)
 		return
 	}
 
-	ph.serveProxy(w, r, reqCtx, t0)
+	ph.serveProxy(rec, r, reqCtx, ri)
 }
 
 // serveProxy handles regular (non-CONNECT) HTTP proxy requests. It obtains a
 // forwarding connection, performs a round-trip through the SPDY data stream,
 // and copies the response back to the client.
-func (ph *ProxyHandler) serveProxy(w http.ResponseWriter, r *http.Request, ctx context.Context, t0 time.Time) {
+func (ph *ProxyHandler) serveProxy(rec *responseRecorder, r *http.Request, ctx context.Context, ri *requestInfo) {
 	fc, err := ph.Pool.ConnectionFor(ctx, r.Host)
 	if err != nil {
+		ri.err = err
 		ph.Pool.Counters.TotalErrors.Add(1)
 		statusCode := forwardErrorStatusCode(err)
-		ph.Logger.Error("Error: "+err.Error(), "path", r.URL.Path, "host", r.Host, "status", statusCode)
-		http.Error(w, err.Error(), statusCode)
+		ph.Logger.Error("Proxy connection failed", "error", err, "path", r.URL.Path, "host", r.Host, "status", statusCode)
+		http.Error(rec, err.Error(), statusCode)
 		return
 	}
 
-	ph.Logger.Info("Routing", "host", r.Host, "pod_namespace", fc.Namespace, "pod_name", fc.PodName, "pod_port", fc.PodPort)
+	ri.podName = fc.PodName
+	ri.podNamespace = fc.Namespace
+	ri.podPort = fc.PodPort
+	ri.connReused = fc.StartTime.Before(ri.startTime)
+
+	ph.Logger.Debug("Routing", "host", r.Host, "pod_namespace", fc.Namespace, "pod_name", fc.PodName, "pod_port", fc.PodPort)
 
 	resp, cleanup, err := ph.roundTrip(ctx, fc, r)
 	if err != nil {
+		ri.err = err
 		ph.Pool.Counters.TotalErrors.Add(1)
-		ph.Logger.Error(err.Error(), "path", r.URL.Path, "host", r.Host)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		ph.Logger.Error("Round-trip failed", "error", err, "path", r.URL.Path, "host", r.Host)
+		http.Error(rec, err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer cleanup()
@@ -140,18 +204,16 @@ func (ph *ProxyHandler) serveProxy(w http.ResponseWriter, r *http.Request, ctx c
 
 	for key, vals := range resp.Header {
 		for _, val := range vals {
-			w.Header().Add(key, val)
+			rec.Header().Add(key, val)
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
+	rec.WriteHeader(resp.StatusCode)
 
-	n, err := io.Copy(w, resp.Body)
-	if err != nil {
-		ph.Logger.Error("cannot copy response body: "+err.Error(), "path", r.URL.Path, "host", r.Host)
+	if _, err := io.Copy(rec, resp.Body); err != nil {
+		ri.err = err
+		ph.Logger.Error("Cannot copy response body", "error", err, "path", r.URL.Path, "host", r.Host)
 		return
 	}
-
-	ph.Logger.Info("ok", "response_status", resp.StatusCode, "response_length_bytes", n, "request_duration_seconds", time.Since(t0).Seconds())
 }
 
 // roundTrip performs a single HTTP round-trip over the SPDY port-forward
@@ -191,39 +253,48 @@ func (ph *ProxyHandler) roundTrip(ctx context.Context, fc *ForwardConnection, r 
 // serveCONNECT handles HTTP CONNECT requests by creating an SPDY data stream
 // to the target pod, hijacking the client connection, and performing
 // bidirectional byte copying.
-func (ph *ProxyHandler) serveCONNECT(w http.ResponseWriter, r *http.Request, ctx context.Context, t0 time.Time) {
+func (ph *ProxyHandler) serveCONNECT(rec *responseRecorder, r *http.Request, ctx context.Context, ri *requestInfo) {
 	fc, err := ph.Pool.ConnectionFor(ctx, r.Host)
 	if err != nil {
+		ri.err = err
 		ph.Pool.Counters.TotalErrors.Add(1)
 		statusCode := forwardErrorStatusCode(err)
-		ph.Logger.Error("CONNECT error: "+err.Error(), "host", r.Host, "status", statusCode)
-		http.Error(w, err.Error(), statusCode)
+		ph.Logger.Error("CONNECT connection failed", "error", err, "host", r.Host, "status", statusCode)
+		http.Error(rec, err.Error(), statusCode)
 		return
 	}
 
-	ph.Logger.Info("CONNECT routing", "host", r.Host, "pod_namespace", fc.Namespace, "pod_name", fc.PodName, "pod_port", fc.PodPort)
+	ri.podName = fc.PodName
+	ri.podNamespace = fc.Namespace
+	ri.podPort = fc.PodPort
+	ri.connReused = fc.StartTime.Before(ri.startTime)
+
+	ph.Logger.Debug("CONNECT routing", "host", r.Host, "pod_namespace", fc.Namespace, "pod_name", fc.PodName, "pod_port", fc.PodPort)
 
 	sp, err := createStreamPair(fc.Conn, fc.PodPort)
 	if err != nil {
+		ri.err = err
 		ph.Pool.Counters.TotalErrors.Add(1)
-		ph.Logger.Error("CONNECT: "+err.Error(), "host", r.Host)
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		ph.Logger.Error("CONNECT stream pair failed", "error", err, "host", r.Host)
+		http.Error(rec, err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer sp.Close()
 
-	hj, ok := w.(http.Hijacker)
+	hj, ok := rec.ResponseWriter.(http.Hijacker)
 	if !ok {
+		ri.err = fmt.Errorf("hijack not supported")
 		ph.Pool.Counters.TotalErrors.Add(1)
-		ph.Logger.Error("CONNECT: response writer does not support hijacking", "host", r.Host)
-		http.Error(w, "hijack not supported", http.StatusInternalServerError)
+		ph.Logger.Error("CONNECT hijack not supported", "host", r.Host)
+		http.Error(rec, "hijack not supported", http.StatusInternalServerError)
 		return
 	}
 
 	clientConn, clientBuf, err := hj.Hijack()
 	if err != nil {
+		ri.err = err
 		ph.Pool.Counters.TotalErrors.Add(1)
-		ph.Logger.Error("CONNECT: cannot hijack connection: "+err.Error(), "host", r.Host)
+		ph.Logger.Error("CONNECT hijack failed", "error", err, "host", r.Host)
 		return
 	}
 	defer clientConn.Close()
@@ -232,17 +303,66 @@ func (ph *ProxyHandler) serveCONNECT(w http.ResponseWriter, r *http.Request, ctx
 
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(sp.Data, clientBuf)
+		n, _ := io.Copy(sp.Data, clientBuf)
+		ri.bytesRecv = n
 		sp.Data.Close()
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(clientConn, sp.Data)
+		n, _ := io.Copy(clientConn, sp.Data)
+		ri.bytesSent = n
 		done <- struct{}{}
 	}()
 
-	// XXX(ripta): wait for both directions to drain before cleanup runs.
+	// Wait for both directions to drain before cleanup runs.
 	<-done
 	<-done
-	ph.Logger.Info("CONNECT done", "host", r.Host, "request_duration_seconds", time.Since(t0).Seconds())
+}
+
+// emitAccessLog writes a single structured access log line per completed request.
+// For CONNECT requests, the message key is "tunnel_completed"; for all others
+// (proxy and control), it is "request_completed".
+func (ph *ProxyHandler) emitAccessLog(r *http.Request, rec *responseRecorder, ri *requestInfo) {
+	duration := time.Since(ri.startTime).Seconds()
+
+	attrs := []slog.Attr{
+		slog.String("method", r.Method),
+		slog.String("host", r.Host),
+	}
+
+	if r.Method == http.MethodConnect {
+		attrs = append(attrs,
+			slog.Float64("duration_seconds", duration),
+			slog.Int64("bytes_sent", ri.bytesSent),
+			slog.Int64("bytes_recv", ri.bytesRecv),
+		)
+	} else {
+		attrs = append(attrs,
+			slog.String("path", r.URL.Path),
+			slog.Int("status", rec.statusCode),
+			slog.Float64("duration_seconds", duration),
+			slog.Int64("response_bytes", rec.bytesWritten),
+		)
+	}
+
+	// Pod fields are only populated for proxy/CONNECT, not control requests.
+	if ri.podName != "" {
+		attrs = append(attrs,
+			slog.String("pod_name", ri.podName),
+			slog.String("pod_namespace", ri.podNamespace),
+			slog.Int("pod_port", ri.podPort),
+			slog.Bool("conn_reuse", ri.connReused),
+		)
+	}
+
+	if ri.err != nil {
+		attrs = append(attrs, slog.String("error", ri.err.Error()))
+	}
+
+	msg := "request_completed"
+	if r.Method == http.MethodConnect {
+		msg = "tunnel_completed"
+	}
+
+	ph.Logger.LogAttrs(r.Context(), slog.LevelInfo, msg, attrs...)
 }

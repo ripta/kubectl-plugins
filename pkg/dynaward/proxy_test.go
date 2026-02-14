@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -835,5 +836,599 @@ func TestServeHTTP_RequestTimeout(t *testing.T) {
 	}
 	if elapsed > 2*time.Second {
 		t.Errorf("request took %v, expected to abort within timeout", elapsed)
+	}
+}
+
+// --- responseRecorder tests ---
+
+// mockHijackableWriter is an http.ResponseWriter that also implements Hijacker.
+type mockHijackableWriter struct {
+	httptest.ResponseRecorder
+	conn    net.Conn
+	hijacked bool
+}
+
+func (m *mockHijackableWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	m.hijacked = true
+	rw := bufio.NewReadWriter(bufio.NewReader(m.conn), bufio.NewWriter(m.conn))
+	return m.conn, rw, nil
+}
+
+type responseRecorderTest struct {
+	name           string
+	action         func(rec *responseRecorder)
+	wantStatus     int
+	wantBytes      int64
+	wantWroteHeader bool
+}
+
+var responseRecorderTests = []responseRecorderTest{
+	{
+		name:           "default status without WriteHeader",
+		action:         func(rec *responseRecorder) {},
+		wantStatus:     200,
+		wantBytes:      0,
+		wantWroteHeader: false,
+	},
+	{
+		name: "explicit WriteHeader",
+		action: func(rec *responseRecorder) {
+			rec.WriteHeader(404)
+		},
+		wantStatus:     404,
+		wantBytes:      0,
+		wantWroteHeader: true,
+	},
+	{
+		name: "Write without WriteHeader implies 200",
+		action: func(rec *responseRecorder) {
+			rec.Write([]byte("hello"))
+		},
+		wantStatus:     200,
+		wantBytes:      5,
+		wantWroteHeader: true,
+	},
+	{
+		name: "double WriteHeader is no-op",
+		action: func(rec *responseRecorder) {
+			rec.WriteHeader(201)
+			rec.WriteHeader(500)
+		},
+		wantStatus:     201,
+		wantBytes:      0,
+		wantWroteHeader: true,
+	},
+	{
+		name: "multiple writes accumulate bytes",
+		action: func(rec *responseRecorder) {
+			rec.Write([]byte("abc"))
+			rec.Write([]byte("de"))
+		},
+		wantStatus:     200,
+		wantBytes:      5,
+		wantWroteHeader: true,
+	},
+}
+
+func TestResponseRecorder(t *testing.T) {
+	for _, tt := range responseRecorderTests {
+		t.Run(tt.name, func(t *testing.T) {
+			inner := httptest.NewRecorder()
+			rec := newResponseRecorder(inner)
+			tt.action(rec)
+
+			if rec.statusCode != tt.wantStatus {
+				t.Errorf("statusCode = %d, want %d", rec.statusCode, tt.wantStatus)
+			}
+			if rec.bytesWritten != tt.wantBytes {
+				t.Errorf("bytesWritten = %d, want %d", rec.bytesWritten, tt.wantBytes)
+			}
+			if rec.wroteHeader != tt.wantWroteHeader {
+				t.Errorf("wroteHeader = %v, want %v", rec.wroteHeader, tt.wantWroteHeader)
+			}
+		})
+	}
+}
+
+func TestResponseRecorder_Hijack(t *testing.T) {
+	t.Run("delegates to hijackable writer", func(t *testing.T) {
+		server, client := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+
+		inner := &mockHijackableWriter{conn: server}
+		rec := newResponseRecorder(inner)
+
+		conn, _, err := rec.Hijack()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if conn != server {
+			t.Error("Hijack returned wrong connection")
+		}
+		if !inner.hijacked {
+			t.Error("expected inner writer Hijack to be called")
+		}
+	})
+
+	t.Run("error on non-hijackable writer", func(t *testing.T) {
+		inner := httptest.NewRecorder()
+		rec := newResponseRecorder(inner)
+
+		_, _, err := rec.Hijack()
+		if err == nil {
+			t.Fatal("expected error from non-hijackable writer")
+		}
+	})
+}
+
+// --- Access log test helpers ---
+
+// syncBuffer is a thread-safe wrapper around bytes.Buffer, needed because
+// httptest.Server handler goroutines may write to the logger concurrently
+// with the test goroutine reading the buffer (especially for CONNECT/hijack).
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (sb *syncBuffer) Write(p []byte) (int, error) {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.buf.Write(p)
+}
+
+func (sb *syncBuffer) String() string {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.buf.String()
+}
+
+// newTestLogger creates a slog.Logger that writes JSON to the provided buffer
+// at the specified level.
+func newTestLogger(buf *syncBuffer, level slog.Level) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: level}))
+}
+
+// logEntry represents a parsed JSON log line.
+type logEntry map[string]any
+
+// parseLogLines parses newline-delimited JSON log lines from buf.
+func parseLogLines(buf *syncBuffer) []logEntry {
+	var entries []logEntry
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var e logEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			continue
+		}
+		entries = append(entries, e)
+	}
+	return entries
+}
+
+// filterByMsg returns entries matching the given message.
+func filterByMsg(entries []logEntry, msg string) []logEntry {
+	var out []logEntry
+	for _, e := range entries {
+		if e["msg"] == msg {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// newLoggedCachedProxyHandler is like newCachedProxyHandler but uses a custom logger.
+func newLoggedCachedProxyHandler(conn httpstream.Connection, podPort int, logger *slog.Logger) *ProxyHandler {
+	const hostport = "svc.ns.svc.cluster.local:8080"
+	fc := &ForwardConnection{
+		Conn:        conn,
+		StartTime:   time.Now().Add(-time.Second), // started before this request
+		Namespace:   "ns",
+		ServiceName: "svc",
+		PodName:     "pod-1",
+		PodPort:     podPort,
+	}
+	fc.Touch()
+
+	pool := &ForwardPool{
+		Logger:     logger,
+		startTime:  time.Now(),
+		listenAddr: "localhost:3128",
+		cache:      map[string]*ForwardConnection{hostport: fc},
+		inflight:   map[string]*inflightEntry{},
+		ctx:        context.Background(),
+	}
+
+	ctrl := http.NewServeMux()
+	registerControlRoutes(ctrl, pool)
+
+	return &ProxyHandler{
+		Pool:           pool,
+		Logger:         logger,
+		ControlMux:     ctrl,
+		ControlAddr:    "localhost:3128",
+		ControlEnabled: true,
+	}
+}
+
+func TestAccessLog_ProxyHappyPath(t *testing.T) {
+	var buf syncBuffer
+	logger := newTestLogger(&buf,slog.LevelInfo)
+
+	conn := newStreamingMockConnection(proxyStreamCreateFn(httpResponse(200, "hello")))
+	ph := newLoggedCachedProxyHandler(conn, 8080, logger)
+
+	req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
+	w := httptest.NewRecorder()
+	ph.ServeHTTP(w, req)
+
+	entries := parseLogLines(&buf)
+	access := filterByMsg(entries, "request_completed")
+	if len(access) != 1 {
+		t.Fatalf("expected 1 access log, got %d: %v", len(access), entries)
+	}
+
+	e := access[0]
+	if e["method"] != "GET" {
+		t.Errorf("method = %v, want GET", e["method"])
+	}
+	if e["path"] != "/test" {
+		t.Errorf("path = %v, want /test", e["path"])
+	}
+	if status, ok := e["status"].(float64); !ok || int(status) != 200 {
+		t.Errorf("status = %v, want 200", e["status"])
+	}
+	if e["pod_name"] != "pod-1" {
+		t.Errorf("pod_name = %v, want pod-1", e["pod_name"])
+	}
+	if e["pod_namespace"] != "ns" {
+		t.Errorf("pod_namespace = %v, want ns", e["pod_namespace"])
+	}
+	if _, ok := e["error"]; ok {
+		t.Errorf("unexpected error field: %v", e["error"])
+	}
+	if connReuse, ok := e["conn_reuse"].(bool); !ok || !connReuse {
+		t.Errorf("conn_reuse = %v, want true", e["conn_reuse"])
+	}
+}
+
+func TestAccessLog_ProxyConnectionForError(t *testing.T) {
+	var buf syncBuffer
+	logger := newTestLogger(&buf,slog.LevelInfo)
+
+	pool := &ForwardPool{
+		Logger:     logger,
+		startTime:  time.Now(),
+		listenAddr: "localhost:3128",
+		cache:      map[string]*ForwardConnection{},
+		inflight:   map[string]*inflightEntry{},
+		ctx:        context.Background(),
+		dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
+			return nil, NewForwardError(http.StatusNotFound, "service not found", nil)
+		},
+	}
+
+	ph := &ProxyHandler{
+		Pool:           pool,
+		Logger:         logger,
+		ControlMux:     http.NewServeMux(),
+		ControlAddr:    "localhost:3128",
+		ControlEnabled: false,
+	}
+
+	req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
+	w := httptest.NewRecorder()
+	ph.ServeHTTP(w, req)
+
+	entries := parseLogLines(&buf)
+	access := filterByMsg(entries, "request_completed")
+	if len(access) != 1 {
+		t.Fatalf("expected 1 access log, got %d: %v", len(access), entries)
+	}
+
+	e := access[0]
+	if _, ok := e["error"]; !ok {
+		t.Error("expected error field in access log")
+	}
+	if status, ok := e["status"].(float64); !ok || int(status) != http.StatusNotFound {
+		t.Errorf("status = %v, want 404", e["status"])
+	}
+	// No pod fields when ConnectionFor fails
+	if _, ok := e["pod_name"]; ok {
+		t.Error("unexpected pod_name in access log for connection error")
+	}
+}
+
+func TestAccessLog_ProxyRoundTripError(t *testing.T) {
+	var buf syncBuffer
+	logger := newTestLogger(&buf,slog.LevelInfo)
+
+	conn := newStreamingMockConnection(func(_ int, _ http.Header) (httpstream.Stream, error) {
+		return nil, fmt.Errorf("boom")
+	})
+	ph := newLoggedCachedProxyHandler(conn, 8080, logger)
+
+	req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
+	w := httptest.NewRecorder()
+	ph.ServeHTTP(w, req)
+
+	entries := parseLogLines(&buf)
+	access := filterByMsg(entries, "request_completed")
+	if len(access) != 1 {
+		t.Fatalf("expected 1 access log, got %d: %v", len(access), entries)
+	}
+
+	e := access[0]
+	if _, ok := e["error"]; !ok {
+		t.Error("expected error field in access log")
+	}
+	if e["pod_name"] != "pod-1" {
+		t.Errorf("pod_name = %v, want pod-1", e["pod_name"])
+	}
+}
+
+func TestAccessLog_ControlEnabled(t *testing.T) {
+	var buf syncBuffer
+	logger := newTestLogger(&buf,slog.LevelInfo)
+
+	pool := newTestPool()
+	ctrl := http.NewServeMux()
+	registerControlRoutes(ctrl, pool)
+
+	ph := &ProxyHandler{
+		Pool:           pool,
+		Logger:         logger,
+		ControlMux:     ctrl,
+		ControlAddr:    "localhost:3128",
+		ControlEnabled: true,
+	}
+
+	req := httptest.NewRequest("GET", "http://localhost:3128/api/v1/status", nil)
+	w := httptest.NewRecorder()
+	ph.ServeHTTP(w, req)
+
+	entries := parseLogLines(&buf)
+	access := filterByMsg(entries, "request_completed")
+	if len(access) != 1 {
+		t.Fatalf("expected 1 access log, got %d: %v", len(access), entries)
+	}
+
+	e := access[0]
+	if e["path"] != "/api/v1/status" {
+		t.Errorf("path = %v, want /api/v1/status", e["path"])
+	}
+	// Control requests should not have pod fields
+	if _, ok := e["pod_name"]; ok {
+		t.Error("unexpected pod_name in control request access log")
+	}
+}
+
+func TestAccessLog_ControlDisabled(t *testing.T) {
+	var buf syncBuffer
+	logger := newTestLogger(&buf,slog.LevelInfo)
+
+	pool := newTestPool()
+	ph := &ProxyHandler{
+		Pool:           pool,
+		Logger:         logger,
+		ControlMux:     http.NewServeMux(),
+		ControlAddr:    "localhost:3128",
+		ControlEnabled: false,
+	}
+
+	req := httptest.NewRequest("GET", "http://localhost:3128/api/v1/status", nil)
+	w := httptest.NewRecorder()
+	ph.ServeHTTP(w, req)
+
+	entries := parseLogLines(&buf)
+	access := filterByMsg(entries, "request_completed")
+	if len(access) != 1 {
+		t.Fatalf("expected 1 access log, got %d: %v", len(access), entries)
+	}
+
+	e := access[0]
+	if status, ok := e["status"].(float64); !ok || int(status) != 403 {
+		t.Errorf("status = %v, want 403", e["status"])
+	}
+}
+
+func TestAccessLog_InfoLevelOnlyOneAccessLine(t *testing.T) {
+	var buf syncBuffer
+	logger := newTestLogger(&buf,slog.LevelInfo)
+
+	conn := newStreamingMockConnection(proxyStreamCreateFn(httpResponse(200, "ok")))
+	ph := newLoggedCachedProxyHandler(conn, 8080, logger)
+
+	req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
+	w := httptest.NewRecorder()
+	ph.ServeHTTP(w, req)
+
+	entries := parseLogLines(&buf)
+	// At Info level, there should be exactly 1 log line: the access log.
+	// The old "Received proxy request", "Routing", and "ok" logs are now
+	// Debug or removed.
+	if len(entries) != 1 {
+		for i, e := range entries {
+			t.Logf("  entry[%d]: msg=%v level=%v", i, e["msg"], e["level"])
+		}
+		t.Fatalf("expected exactly 1 Info-level log line, got %d", len(entries))
+	}
+	if entries[0]["msg"] != "request_completed" {
+		t.Errorf("msg = %v, want request_completed", entries[0]["msg"])
+	}
+}
+
+func TestAccessLog_DebugLevelIncludesPhaseLines(t *testing.T) {
+	var buf syncBuffer
+	logger := newTestLogger(&buf,slog.LevelDebug)
+
+	conn := newStreamingMockConnection(proxyStreamCreateFn(httpResponse(200, "ok")))
+	ph := newLoggedCachedProxyHandler(conn, 8080, logger)
+
+	req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
+	w := httptest.NewRecorder()
+	ph.ServeHTTP(w, req)
+
+	entries := parseLogLines(&buf)
+	// At Debug level we should see phase logs plus the access log.
+	if len(entries) < 2 {
+		t.Fatalf("expected multiple log lines at Debug level, got %d", len(entries))
+	}
+
+	access := filterByMsg(entries, "request_completed")
+	if len(access) != 1 {
+		t.Fatalf("expected 1 access log, got %d", len(access))
+	}
+
+	// Should see the demoted "Received proxy request" and "Routing" as Debug
+	proxy := filterByMsg(entries, "Received proxy request")
+	routing := filterByMsg(entries, "Routing")
+	if len(proxy) != 1 {
+		t.Errorf("expected 1 'Received proxy request' debug log, got %d", len(proxy))
+	}
+	if len(routing) != 1 {
+		t.Errorf("expected 1 'Routing' debug log, got %d", len(routing))
+	}
+}
+
+func TestAccessLog_ErrorHasStructuredField(t *testing.T) {
+	var buf syncBuffer
+	logger := newTestLogger(&buf,slog.LevelError)
+
+	pool := &ForwardPool{
+		Logger:     logger,
+		startTime:  time.Now(),
+		listenAddr: "localhost:3128",
+		cache:      map[string]*ForwardConnection{},
+		inflight:   map[string]*inflightEntry{},
+		ctx:        context.Background(),
+		dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
+			return nil, NewForwardError(http.StatusNotFound, "service not found", nil)
+		},
+	}
+
+	ph := &ProxyHandler{
+		Pool:           pool,
+		Logger:         logger,
+		ControlMux:     http.NewServeMux(),
+		ControlAddr:    "localhost:3128",
+		ControlEnabled: false,
+	}
+
+	req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
+	w := httptest.NewRecorder()
+	ph.ServeHTTP(w, req)
+
+	entries := parseLogLines(&buf)
+	errorLogs := filterByMsg(entries, "Proxy connection failed")
+	if len(errorLogs) != 1 {
+		t.Fatalf("expected 1 error log, got %d", len(errorLogs))
+	}
+
+	// The error log should have a structured "error" field, not concatenated into the message
+	if _, ok := errorLogs[0]["error"]; !ok {
+		t.Error("error log missing structured 'error' field")
+	}
+}
+
+func TestAccessLog_CONNECTHappyPath(t *testing.T) {
+	upstreamR, upstreamW := io.Pipe()
+	downstreamR, downstreamW := io.Pipe()
+
+	dataStream := &duplexMockStream{
+		reader:  upstreamR,
+		writer:  downstreamW,
+		headers: http.Header{},
+		closeFn: func() error {
+			upstreamR.Close()
+			downstreamW.Close()
+			return nil
+		},
+	}
+
+	conn := newStreamingMockConnection(func(idx int, _ http.Header) (httpstream.Stream, error) {
+		if idx == 0 {
+			return newErrorStream(), nil
+		}
+		return dataStream, nil
+	})
+
+	var buf syncBuffer
+	logger := newTestLogger(&buf,slog.LevelInfo)
+	ph := newLoggedCachedProxyHandler(conn, 8080, logger)
+	srv := httptest.NewServer(ph)
+	defer srv.Close()
+
+	tcpConn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer tcpConn.Close()
+	tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	fmt.Fprintf(tcpConn, "CONNECT svc.ns.svc.cluster.local:8080 HTTP/1.1\r\nHost: svc.ns.svc.cluster.local:8080\r\n\r\n")
+
+	br := bufio.NewReader(tcpConn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read status: %v", err)
+	}
+	if !strings.HasPrefix(statusLine, "HTTP/1.1 200") {
+		t.Fatalf("status = %q, want 200", strings.TrimSpace(statusLine))
+	}
+	br.ReadString('\n')
+
+	// Send some data through the tunnel
+	upstreamW.Write([]byte("test-data"))
+	readBuf := make([]byte, 64)
+	n, err := br.Read(readBuf)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(readBuf[:n]) != "test-data" {
+		t.Errorf("got %q, want test-data", string(readBuf[:n]))
+	}
+
+	// Close to end the tunnel
+	upstreamW.Close()
+	tcpConn.Close()
+	io.Copy(io.Discard, downstreamR)
+
+	// Poll until the deferred access log appears. With hijacked connections,
+	// httptest.Server.Close does not wait for handler completion, so we poll
+	// the thread-safe buffer instead.
+	deadline := time.After(5 * time.Second)
+	var tunnel []logEntry
+	for {
+		entries := parseLogLines(&buf)
+		tunnel = filterByMsg(entries, "tunnel_completed")
+		if len(tunnel) == 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for tunnel_completed log; got entries: %v", parseLogLines(&buf))
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	e := tunnel[0]
+	if e["method"] != "CONNECT" {
+		t.Errorf("method = %v, want CONNECT", e["method"])
+	}
+	if e["pod_name"] != "pod-1" {
+		t.Errorf("pod_name = %v, want pod-1", e["pod_name"])
+	}
+	if _, ok := e["bytes_sent"]; !ok {
+		t.Error("missing bytes_sent field")
+	}
+	if _, ok := e["bytes_recv"]; !ok {
+		t.Error("missing bytes_recv field")
+	}
+	if _, ok := e["error"]; ok {
+		t.Errorf("unexpected error field: %v", e["error"])
 	}
 }
