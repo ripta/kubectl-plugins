@@ -196,16 +196,9 @@ func TestIsPodReady(t *testing.T) {
 	}
 }
 
-type selectPodTest struct {
-	name    string
-	pods    []corev1.Pod
-	wantNil bool
-	wantPod string
-}
-
 var (
 	readyPodFixture = corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "ready-pod"},
+		ObjectMeta: metav1.ObjectMeta{Name: "ready-pod", UID: "uid-ready"},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
 			Conditions: []corev1.PodCondition{
@@ -214,7 +207,7 @@ var (
 		},
 	}
 	runningPodFixture = corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "running-pod"},
+		ObjectMeta: metav1.ObjectMeta{Name: "running-pod", UID: "uid-running"},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
 			Conditions: []corev1.PodCondition{
@@ -223,59 +216,115 @@ var (
 		},
 	}
 	pendingPodFixture = corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "pending-pod"},
+		ObjectMeta: metav1.ObjectMeta{Name: "pending-pod", UID: "uid-pending"},
 		Status:     corev1.PodStatus{Phase: corev1.PodPending},
-	}
-
-	selectPodTests = []selectPodTest{
-		{
-			name:    "prefers ready over running",
-			pods:    []corev1.Pod{runningPodFixture, readyPodFixture},
-			wantPod: "ready-pod",
-		},
-		{
-			name:    "falls back to running when no ready",
-			pods:    []corev1.Pod{runningPodFixture},
-			wantPod: "running-pod",
-		},
-		{
-			name:    "empty list",
-			pods:    []corev1.Pod{},
-			wantNil: true,
-		},
-		{
-			name:    "all pending",
-			pods:    []corev1.Pod{pendingPodFixture},
-			wantNil: true,
-		},
-		{
-			name:    "ready pod among pending",
-			pods:    []corev1.Pod{pendingPodFixture, readyPodFixture, pendingPodFixture},
-			wantPod: "ready-pod",
-		},
 	}
 )
 
-func TestSelectPod(t *testing.T) {
+func TestSelectPods(t *testing.T) {
 	logger := slog.Default()
 
-	for _, tt := range selectPodTests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := selectPod(tt.pods, logger)
-			if tt.wantNil {
-				if got != nil {
-					t.Errorf("selectPod() = %v, want nil", got.Name)
-				}
-				return
-			}
-			if got == nil {
-				t.Fatal("selectPod() = nil, want non-nil")
-			}
-			if got.Name != tt.wantPod {
-				t.Errorf("selectPod().Name = %q, want %q", got.Name, tt.wantPod)
-			}
-		})
-	}
+	t.Run("prefers ready over running", func(t *testing.T) {
+		got := selectPods([]corev1.Pod{runningPodFixture, readyPodFixture}, 1, nil, logger)
+		if len(got) != 1 {
+			t.Fatalf("selectPods() len = %d, want 1", len(got))
+		}
+		if got[0].Name != "ready-pod" {
+			t.Errorf("selectPods()[0].Name = %q, want %q", got[0].Name, "ready-pod")
+		}
+	})
+
+	t.Run("falls back to running when no ready", func(t *testing.T) {
+		got := selectPods([]corev1.Pod{runningPodFixture}, 1, nil, logger)
+		if len(got) != 1 {
+			t.Fatalf("selectPods() len = %d, want 1", len(got))
+		}
+		if got[0].Name != "running-pod" {
+			t.Errorf("selectPods()[0].Name = %q, want %q", got[0].Name, "running-pod")
+		}
+	})
+
+	t.Run("empty list", func(t *testing.T) {
+		got := selectPods([]corev1.Pod{}, 1, nil, logger)
+		if got != nil {
+			t.Errorf("selectPods() = %v, want nil", got)
+		}
+	})
+
+	t.Run("all pending", func(t *testing.T) {
+		got := selectPods([]corev1.Pod{pendingPodFixture}, 1, nil, logger)
+		if got != nil {
+			t.Errorf("selectPods() = %v, want nil", got)
+		}
+	})
+
+	t.Run("ready pod among pending", func(t *testing.T) {
+		got := selectPods([]corev1.Pod{pendingPodFixture, readyPodFixture, pendingPodFixture}, 1, nil, logger)
+		if len(got) != 1 {
+			t.Fatalf("selectPods() len = %d, want 1", len(got))
+		}
+		if got[0].Name != "ready-pod" {
+			t.Errorf("selectPods()[0].Name = %q, want %q", got[0].Name, "ready-pod")
+		}
+	})
+
+	t.Run("returns up to count", func(t *testing.T) {
+		readyPod2 := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "ready-pod-2", UID: "uid-ready-2"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				},
+			},
+		}
+		readyPod3 := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "ready-pod-3", UID: "uid-ready-3"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				},
+			},
+		}
+		got := selectPods([]corev1.Pod{readyPodFixture, readyPod2, readyPod3}, 2, nil, logger)
+		if len(got) != 2 {
+			t.Fatalf("selectPods() len = %d, want 2", len(got))
+		}
+	})
+
+	t.Run("excludes by UID", func(t *testing.T) {
+		readyPod2 := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "ready-pod-2", UID: "uid-ready-2"},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+				},
+			},
+		}
+		got := selectPods([]corev1.Pod{readyPodFixture, readyPod2}, 2, []string{"uid-ready"}, logger)
+		if len(got) != 1 {
+			t.Fatalf("selectPods() len = %d, want 1", len(got))
+		}
+		if got[0].Name != "ready-pod-2" {
+			t.Errorf("selectPods()[0].Name = %q, want %q", got[0].Name, "ready-pod-2")
+		}
+	})
+
+	t.Run("all excluded returns nil", func(t *testing.T) {
+		got := selectPods([]corev1.Pod{readyPodFixture}, 1, []string{"uid-ready"}, logger)
+		if got != nil {
+			t.Errorf("selectPods() = %v, want nil", got)
+		}
+	})
+
+	t.Run("count exceeds available returns all", func(t *testing.T) {
+		got := selectPods([]corev1.Pod{readyPodFixture}, 5, nil, logger)
+		if len(got) != 1 {
+			t.Fatalf("selectPods() len = %d, want 1", len(got))
+		}
+	})
 }
 
 type isNamespaceAllowedTest struct {
@@ -426,13 +475,17 @@ func TestForwardPool_EvictConnection(t *testing.T) {
 	conn := newMockConnection()
 	fwd := &ForwardPool{
 		Logger: slog.Default(),
-		cache: map[string]*ForwardConnection{
+		cache: map[string]*connectionSet{
 			"svc.ns.svc.cluster.local:80": {
-				Conn:        conn,
-				Namespace:   "ns",
-				ServiceName: "svc",
-				PodName:     "pod-1",
-				PodPort:     8080,
+				conns: []*ForwardConnection{
+					{
+						Conn:        conn,
+						Namespace:   "ns",
+						ServiceName: "svc",
+						PodName:     "pod-1",
+						PodPort:     8080,
+					},
+				},
 			},
 		},
 		ctx: context.Background(),
@@ -460,7 +513,7 @@ func TestForwardPool_EvictConnection(t *testing.T) {
 func newTestPoolWithDial(dial func(ctx context.Context, hostport string) (*ForwardConnection, error)) *ForwardPool {
 	return &ForwardPool{
 		Logger:   slog.Default(),
-		cache:    map[string]*ForwardConnection{},
+		cache:    map[string]*connectionSet{},
 		inflight: map[string]*inflightEntry{},
 		ctx:      context.Background(),
 		dialFunc: dial,
@@ -690,4 +743,192 @@ func TestConnectionFor_ContextCancellation(t *testing.T) {
 
 	creatorCancel()
 	wg.Wait()
+}
+
+func TestConnectionFor_RoundRobin(t *testing.T) {
+	// Pre-populate a set with 3 connections and verify round-robin selection.
+	conns := make([]*ForwardConnection, 3)
+	for i := range conns {
+		conns[i] = &ForwardConnection{
+			Conn:      newMockConnection(),
+			StartTime: time.Now(),
+			PodName:   fmt.Sprintf("pod-%d", i),
+		}
+		conns[i].Touch()
+	}
+
+	fwd := &ForwardPool{
+		Logger: slog.Default(),
+		cache: map[string]*connectionSet{
+			"svc.ns.svc.cluster.local:80": {conns: conns},
+		},
+		inflight: map[string]*inflightEntry{},
+		ctx:      context.Background(),
+	}
+
+	seen := make([]string, 6)
+	for i := range 6 {
+		fc, err := fwd.ConnectionFor(context.Background(), "svc.ns.svc.cluster.local:80")
+		if err != nil {
+			t.Fatalf("call %d: unexpected error: %v", i, err)
+		}
+		seen[i] = fc.PodName
+	}
+
+	// With round-robin, we expect cycling through the 3 pods twice.
+	for i := range 3 {
+		if seen[i] != seen[i+3] {
+			t.Errorf("expected round-robin cycle, but call %d=%q != call %d=%q", i, seen[i], i+3, seen[i+3])
+		}
+	}
+
+	// All three pods should appear in the first 3 calls.
+	unique := map[string]bool{}
+	for _, name := range seen[:3] {
+		unique[name] = true
+	}
+	if len(unique) != 3 {
+		t.Errorf("expected 3 unique pods in first 3 calls, got %d: %v", len(unique), seen[:3])
+	}
+}
+
+func TestConnectionFor_BackgroundExpansion(t *testing.T) {
+	var callCount atomic.Int32
+	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+		n := callCount.Add(1)
+		return &ForwardConnection{
+			Conn:      newMockConnection(),
+			StartTime: time.Now(),
+			PodUID:    fmt.Sprintf("uid-%d", n),
+			PodName:   fmt.Sprintf("pod-%d", n),
+		}, nil
+	}
+
+	fwd := &ForwardPool{
+		Logger:             slog.Default(),
+		MaxConnsPerService: 3,
+		cache:              map[string]*connectionSet{},
+		inflight:           map[string]*inflightEntry{},
+		ctx:                context.Background(),
+		dialFunc:           dial,
+	}
+
+	// First ConnectionFor creates 1 connection and kicks off background expansion.
+	fc, err := fwd.ConnectionFor(context.Background(), "svc.ns.svc.cluster.local:80")
+	if err != nil {
+		t.Fatalf("ConnectionFor error: %v", err)
+	}
+	if fc == nil {
+		t.Fatal("ConnectionFor returned nil")
+	}
+
+	// Poll until the set fills to MaxConnsPerService.
+	deadline := time.After(5 * time.Second)
+	for {
+		fwd.mut.RLock()
+		cs := fwd.cache["svc.ns.svc.cluster.local:80"]
+		n := 0
+		if cs != nil {
+			n = cs.len()
+		}
+		fwd.mut.RUnlock()
+
+		if n >= 3 {
+			break
+		}
+
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for expansion, got %d connections", n)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	if got := callCount.Load(); got != 3 {
+		t.Errorf("dial called %d times, want 3", got)
+	}
+}
+
+func TestReapConnections_PerConnection(t *testing.T) {
+	conn1 := newMockConnection()
+	conn2 := newMockConnection()
+
+	now := time.Now()
+	fc1 := &ForwardConnection{
+		Conn:      conn1,
+		StartTime: now,
+		PodName:   "pod-1",
+	}
+	fc1.Touch() // recently used
+
+	fc2 := &ForwardConnection{
+		Conn:      conn2,
+		StartTime: now.Add(-10 * time.Minute),
+		PodName:   "pod-2",
+	}
+	// fc2 has no Touch, so LastUsedAt returns StartTime (10m ago)
+
+	fwd := &ForwardPool{
+		Logger:      slog.Default(),
+		IdleTimeout: 5 * time.Minute,
+		cache: map[string]*connectionSet{
+			"svc.ns.svc.cluster.local:80": {conns: []*ForwardConnection{fc1, fc2}},
+		},
+		inflight: map[string]*inflightEntry{},
+		ctx:      context.Background(),
+	}
+
+	fwd.reapConnections()
+
+	fwd.mut.RLock()
+	cs := fwd.cache["svc.ns.svc.cluster.local:80"]
+	fwd.mut.RUnlock()
+
+	if cs == nil {
+		t.Fatal("expected set to remain (one connection still active)")
+	}
+	if cs.len() != 1 {
+		t.Errorf("expected 1 connection after reap, got %d", cs.len())
+	}
+	if cs.conns[0].PodName != "pod-1" {
+		t.Errorf("expected pod-1 to survive, got %q", cs.conns[0].PodName)
+	}
+	if !conn2.closed {
+		t.Error("expected conn2 to be closed")
+	}
+}
+
+func TestEvictConnection_ClosesEntireSet(t *testing.T) {
+	mocks := []*mockConnection{newMockConnection(), newMockConnection(), newMockConnection()}
+	conns := make([]*ForwardConnection, len(mocks))
+	for i, m := range mocks {
+		conns[i] = &ForwardConnection{
+			Conn:      m,
+			StartTime: time.Now(),
+			PodName:   fmt.Sprintf("pod-%d", i),
+		}
+	}
+
+	fwd := &ForwardPool{
+		Logger: slog.Default(),
+		cache: map[string]*connectionSet{
+			"svc.ns.svc.cluster.local:80": {conns: conns},
+		},
+		inflight: map[string]*inflightEntry{},
+		ctx:      context.Background(),
+	}
+
+	if !fwd.EvictConnection("svc.ns.svc.cluster.local:80") {
+		t.Error("EvictConnection returned false")
+	}
+
+	if len(fwd.cache) != 0 {
+		t.Errorf("cache should be empty, got %d entries", len(fwd.cache))
+	}
+
+	for i, m := range mocks {
+		if !m.closed {
+			t.Errorf("mock[%d] should be closed", i)
+		}
+	}
 }

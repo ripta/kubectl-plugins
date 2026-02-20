@@ -19,10 +19,11 @@ type Options struct {
 	Control   bool
 	Verbosity VerbosityLevel
 
-	ConnectTimeout time.Duration
-	RequestTimeout time.Duration
-	IdleTimeout    time.Duration
-	ConnectionTTL  time.Duration
+	ConnectTimeout        time.Duration
+	RequestTimeout        time.Duration
+	IdleTimeout           time.Duration
+	ConnectionTTL         time.Duration
+	ConnectionsPerService int
 
 	Namespaces        []string
 	AllNamespaces     bool
@@ -39,6 +40,7 @@ func (o *Options) Bind(cmd *cobra.Command) {
 	cmd.PersistentFlags().DurationVar(&o.RequestTimeout, "request-timeout", o.RequestTimeout, "Timeout for individual proxy requests")
 	cmd.PersistentFlags().DurationVar(&o.IdleTimeout, "idle-timeout", o.IdleTimeout, "Evict connections idle longer than this duration")
 	cmd.PersistentFlags().DurationVar(&o.ConnectionTTL, "connection-ttl", o.ConnectionTTL, "Maximum lifetime of a connection")
+	cmd.PersistentFlags().IntVar(&o.ConnectionsPerService, "connections-per-service", o.ConnectionsPerService, "Number of connections per service (each to a different pod)")
 
 	vl := enumflag.New(&o.Verbosity, "verbosity", VerbosityLevelOptions, enumflag.EnumCaseSensitive)
 	cmd.PersistentFlags().VarP(vl, "log-level", "l", "Log verbosity level, one of: info, debug, trace (default: info)")
@@ -74,6 +76,10 @@ func (o *Options) Validate(_ *cobra.Command) error {
 
 	if !strings.Contains(o.Listen, ":") {
 		return fmt.Errorf("expecting listen %q to contain ':' in the form of IP:PORT", o.Listen)
+	}
+
+	if o.ConnectionsPerService < 1 {
+		return fmt.Errorf("--connections-per-service must be at least 1, got %d", o.ConnectionsPerService)
 	}
 
 	return nil

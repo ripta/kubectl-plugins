@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"net"
 	"net/http"
 	"slices"
@@ -74,11 +75,12 @@ type ForwardPool struct {
 	ConnectTimeout    time.Duration
 	IdleTimeout       time.Duration
 	ConnectionTTL     time.Duration
+	MaxConnsPerService int
 	AllowedNamespaces []string
 
-	startTime time.Time
+	startTime  time.Time
 	listenAddr string
-	cache      map[string]*ForwardConnection
+	cache      map[string]*connectionSet
 	inflight   map[string]*inflightEntry
 	mut        sync.RWMutex
 	ctx        context.Context
@@ -99,10 +101,8 @@ func (fwd *ForwardPool) Close() {
 	fwd.mut.Lock()
 	defer fwd.mut.Unlock()
 
-	for hostport, fc := range fwd.cache {
-		if err := fc.Conn.Close(); err != nil {
-			fwd.Logger.Error("closing connection", "error", err, "host:port", hostport)
-		}
+	for hostport, cs := range fwd.cache {
+		cs.closeAll()
 		delete(fwd.cache, hostport)
 	}
 }
@@ -128,23 +128,30 @@ func (fwd *ForwardPool) reapConnections() {
 	fwd.mut.Lock()
 	defer fwd.mut.Unlock()
 
-	for hostport, fc := range fwd.cache {
-		idle := now.Sub(fc.LastUsedAt())
-		age := now.Sub(fc.StartTime)
+	for hostport, cs := range fwd.cache {
+		// Iterate backwards so removal by index is safe.
+		for i := len(cs.conns) - 1; i >= 0; i-- {
+			fc := cs.conns[i]
+			idle := now.Sub(fc.LastUsedAt())
+			age := now.Sub(fc.StartTime)
 
-		reap := false
-		if fwd.IdleTimeout > 0 && idle > fwd.IdleTimeout {
-			fwd.Logger.Info("Reaping idle connection", "host:port", hostport, "idle", idle.Round(time.Second))
-			reap = true
-		} else if fwd.ConnectionTTL > 0 && age > fwd.ConnectionTTL {
-			fwd.Logger.Info("Reaping expired connection", "host:port", hostport, "age", age.Round(time.Second))
-			reap = true
+			reap := false
+			if fwd.IdleTimeout > 0 && idle > fwd.IdleTimeout {
+				fwd.Logger.Info("Reaping idle connection", "host:port", hostport, "pod", fc.PodName, "idle", idle.Round(time.Second))
+				reap = true
+			} else if fwd.ConnectionTTL > 0 && age > fwd.ConnectionTTL {
+				fwd.Logger.Info("Reaping expired connection", "host:port", hostport, "pod", fc.PodName, "age", age.Round(time.Second))
+				reap = true
+			}
+
+			if reap {
+				fc.Conn.Close()
+				cs.conns = append(cs.conns[:i], cs.conns[i+1:]...)
+				connectionsReapedTotal.Inc()
+			}
 		}
-
-		if reap {
-			fc.Conn.Close()
+		if cs.len() == 0 {
 			delete(fwd.cache, hostport)
-			connectionsReapedTotal.Inc()
 		}
 	}
 }
@@ -155,36 +162,39 @@ func (fwd *ForwardPool) reapConnections() {
 var retryBackoffs = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}
 
 // ConnectionFor finds an existing healthy connection to a pod, or creates one
-// if none exists or the cached connection is unhealthy. Concurrent callers for
+// if none exists or no healthy connections are available. Concurrent callers for
 // the same hostport coalesce into a single creation attempt; callers for
 // different hostports proceed in parallel without blocking each other.
+//
+// After returning the first connection, a background goroutine fills the
+// connection set to MaxConnsPerService if more pods are available.
 func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*ForwardConnection, error) {
 	for {
 		// Fast path — read lock
 		fwd.mut.RLock()
-		conn, ok := fwd.cache[hostport]
-		fwd.mut.RUnlock()
-		if ok && conn.IsHealthy() {
-			fwd.Logger.Debug("Reusing connection", "host:port", hostport)
-			conn.Touch()
-			return conn, nil
+		if cs, ok := fwd.cache[hostport]; ok {
+			if fc := cs.pick(); fc != nil {
+				fwd.mut.RUnlock()
+				fwd.Logger.Debug("Reusing connection", "host:port", hostport)
+				fc.Touch()
+				return fc, nil
+			}
 		}
+		fwd.mut.RUnlock()
 
 		// Slow path — write lock for brief map operations only
 		fwd.mut.Lock()
 
 		// Recheck cache under write lock
-		conn, ok = fwd.cache[hostport]
-		if ok {
-			if conn.IsHealthy() {
+		if cs, ok := fwd.cache[hostport]; ok {
+			if fc := cs.pick(); fc != nil {
 				fwd.mut.Unlock()
 				fwd.Logger.Debug("Reusing connection", "host:port", hostport)
-				conn.Touch()
-				return conn, nil
+				fc.Touch()
+				return fc, nil
 			}
-			// Evict unhealthy connection
-			fwd.Logger.Debug("Evicting unhealthy connection", "host:port", hostport)
-			conn.Conn.Close()
+			// All connections unhealthy — remove the set
+			cs.closeAll()
 			delete(fwd.cache, hostport)
 		}
 
@@ -217,8 +227,18 @@ func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*Fo
 		fwd.mut.Lock()
 		delete(fwd.inflight, hostport)
 		if err == nil {
-			fwd.cache[hostport] = newConn
+			cs := fwd.cache[hostport]
+			if cs == nil {
+				cs = &connectionSet{}
+				fwd.cache[hostport] = cs
+			}
+			cs.add(newConn)
 			go fwd.monitorConnection(hostport, newConn)
+
+			// Kick off background expansion if we have room for more connections
+			if fwd.MaxConnsPerService > 1 && cs.len() < fwd.MaxConnsPerService {
+				go fwd.expandConnectionSet(hostport, fwd.MaxConnsPerService)
+			}
 		} else if !isRetryableError(err) {
 			entry.err = err
 		}
@@ -278,13 +298,72 @@ func (fwd *ForwardPool) monitorConnection(hostport string, conn *ForwardConnecti
 	select {
 	case <-conn.Conn.CloseChan():
 		fwd.mut.Lock()
-		defer fwd.mut.Unlock()
-		// Only delete if this is still the same connection (may have been replaced)
-		if current, ok := fwd.cache[hostport]; ok && current == conn {
-			delete(fwd.cache, hostport)
+		cs, ok := fwd.cache[hostport]
+		if ok {
+			cs.remove(conn)
+			if cs.len() == 0 {
+				delete(fwd.cache, hostport)
+			}
 		}
-		fwd.Logger.Debug("Connection closed", "host:port", hostport)
+		needExpand := ok && cs.len() > 0 && fwd.MaxConnsPerService > 1 && cs.len() < fwd.MaxConnsPerService
+		fwd.mut.Unlock()
+		fwd.Logger.Debug("Connection closed", "host:port", hostport, "pod", conn.PodName)
+		if needExpand {
+			go fwd.expandConnectionSet(hostport, fwd.MaxConnsPerService)
+		}
 	case <-fwd.ctx.Done():
+	}
+}
+
+// expandConnectionSet fills the connection set for hostport up to maxConns in
+// the background. It re-lists pods and excludes pods already in the set.
+func (fwd *ForwardPool) expandConnectionSet(hostport string, maxConns int) {
+	for {
+		// Check how many we need under read lock.
+		fwd.mut.RLock()
+		cs, ok := fwd.cache[hostport]
+		if !ok || cs.len() >= maxConns {
+			fwd.mut.RUnlock()
+			return
+		}
+		fwd.mut.RUnlock()
+
+		// Check context before creating.
+		select {
+		case <-fwd.ctx.Done():
+			return
+		default:
+		}
+
+		newConn, err := fwd.createWithRetries(fwd.ctx, hostport)
+		if err != nil {
+			fwd.Logger.Debug("Background expansion failed", "host:port", hostport, "error", err)
+			return
+		}
+
+		// Check for duplicates and add under write lock.
+		fwd.mut.Lock()
+		cs, ok = fwd.cache[hostport]
+		if !ok || cs.len() >= maxConns {
+			// Set was removed or filled by another goroutine.
+			fwd.mut.Unlock()
+			newConn.Conn.Close()
+			return
+		}
+
+		// Check if this pod UID is already in the set (race with another expander).
+		if slices.Contains(cs.podUIDs(), newConn.PodUID) {
+			fwd.mut.Unlock()
+			newConn.Conn.Close()
+			fwd.Logger.Debug("Duplicate pod in expansion, skipping", "host:port", hostport, "pod", newConn.PodName)
+			return
+		}
+
+		cs.add(newConn)
+		go fwd.monitorConnection(hostport, newConn)
+		fwd.mut.Unlock()
+
+		fwd.Logger.Debug("Expanded connection set", "host:port", hostport, "pod", newConn.PodName, "set_size", cs.len())
 	}
 }
 
@@ -345,11 +424,12 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 		return nil, NewForwardError(http.StatusBadGateway, "cannot list pods", err)
 	}
 
-	targetPod := selectPod(pl.Items, fwd.Logger)
-	if targetPod == nil {
+	targetPods := selectPods(pl.Items, 1, nil, fwd.Logger)
+	if len(targetPods) == 0 {
 		return nil, NewForwardError(http.StatusServiceUnavailable,
 			fmt.Sprintf("no healthy pod matching selector %q", listOpts.LabelSelector), nil)
 	}
+	targetPod := targetPods[0]
 	fc.PodUID = string(targetPod.UID)
 	fc.PodName = targetPod.Name
 
@@ -388,29 +468,51 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 	return fc, nil
 }
 
-// selectPod picks the best pod from the list: prefers a Running+Ready pod,
-// falls back to Running-only if no pod passes readiness checks.
-func selectPod(pods []corev1.Pod, logger *slog.Logger) *corev1.Pod {
-	var readyPod, runningPod *corev1.Pod
-	for _, pod := range pods {
-		if pod.Status.Phase != corev1.PodRunning {
+// selectPods picks up to count pods from the list, preferring Running+Ready
+// pods. Pods with UIDs in exclude are skipped. Candidates are shuffled for
+// cross-proxy diversity. Returns nil if no eligible pods remain.
+func selectPods(pods []corev1.Pod, count int, exclude []string, logger *slog.Logger) []*corev1.Pod {
+	excludeSet := make(map[string]struct{}, len(exclude))
+	for _, uid := range exclude {
+		excludeSet[uid] = struct{}{}
+	}
+
+	var ready, running []*corev1.Pod
+	for i := range pods {
+		p := &pods[i]
+		if _, excluded := excludeSet[string(p.UID)]; excluded {
 			continue
 		}
-		if runningPod == nil {
-			runningPod = &pod
+		if p.Status.Phase != corev1.PodRunning {
+			continue
 		}
-		if isPodReady(&pod) && readyPod == nil {
-			readyPod = &pod
+		if isPodReady(p) {
+			ready = append(ready, p)
+		} else {
+			running = append(running, p)
 		}
 	}
 
-	if readyPod != nil {
-		return readyPod
+	candidates := ready
+	if len(candidates) == 0 {
+		candidates = running
+		if len(candidates) > 0 {
+			logger.Warn("No ready pods found, falling back to running pods")
+		}
 	}
-	if runningPod != nil {
-		logger.Warn("No ready pod found, falling back to running pod", "pod", runningPod.Name)
+
+	if len(candidates) == 0 {
+		return nil
 	}
-	return runningPod
+
+	rand.Shuffle(len(candidates), func(i, j int) {
+		candidates[i], candidates[j] = candidates[j], candidates[i]
+	})
+
+	if count > len(candidates) {
+		count = len(candidates)
+	}
+	return candidates[:count]
 }
 
 // isPodReady returns true if the pod is Running and has the PodReady condition
