@@ -3,6 +3,7 @@ package dynaward
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/thediveo/enumflag/v2"
@@ -18,6 +19,11 @@ type Options struct {
 	Control   bool
 	Verbosity VerbosityLevel
 
+	ConnectTimeout time.Duration
+	RequestTimeout time.Duration
+	IdleTimeout    time.Duration
+	ConnectionTTL  time.Duration
+
 	Namespaces        []string
 	AllNamespaces     bool
 	ExplicitNamespace bool
@@ -26,6 +32,13 @@ type Options struct {
 func (o *Options) Bind(cmd *cobra.Command) {
 	cmd.PersistentFlags().BoolVarP(&o.Control, "control", "c", o.Control, "Enable control endpoint")
 	cmd.PersistentFlags().StringVarP(&o.Listen, "listen", "L", o.Listen, "Listen IP:port")
+
+	cmd.PersistentFlags().BoolVarP(&o.AllNamespaces, "all-namespaces", "A", o.AllNamespaces, "Allow forwarding to all namespaces")
+
+	cmd.PersistentFlags().DurationVar(&o.ConnectTimeout, "connect-timeout", o.ConnectTimeout, "Timeout for establishing new connections")
+	cmd.PersistentFlags().DurationVar(&o.RequestTimeout, "request-timeout", o.RequestTimeout, "Timeout for individual proxy requests")
+	cmd.PersistentFlags().DurationVar(&o.IdleTimeout, "idle-timeout", o.IdleTimeout, "Evict connections idle longer than this duration")
+	cmd.PersistentFlags().DurationVar(&o.ConnectionTTL, "connection-ttl", o.ConnectionTTL, "Maximum lifetime of a connection")
 
 	vl := enumflag.New(&o.Verbosity, "verbosity", VerbosityLevelOptions, enumflag.EnumCaseSensitive)
 	cmd.PersistentFlags().VarP(vl, "log-level", "l", "Log verbosity level, one of: info, debug, trace (default: info)")
