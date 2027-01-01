@@ -16,7 +16,7 @@ func newTestPool() *ForwardPool {
 		Logger:     slog.Default(),
 		startTime:  time.Now().Add(-5 * time.Minute),
 		listenAddr: "localhost:3128",
-		cache:      map[string]*ForwardConnection{},
+		cache:      map[string]*connectionSet{},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
 	}
@@ -53,7 +53,7 @@ func TestStatus_PopulatedPool(t *testing.T) {
 		PodPort:     8080,
 	}
 	fc.Touch()
-	fwd.cache["mysvc.myns.svc.cluster.local:8080"] = fc
+	fwd.cache["mysvc.myns.svc.cluster.local:8080"] = &connectionSet{conns: []*ForwardConnection{fc}}
 
 	status := fwd.Status()
 
@@ -93,7 +93,7 @@ func TestStatus_UnhealthyConnection(t *testing.T) {
 		Conn:      conn,
 		StartTime: time.Now(),
 	}
-	fwd.cache["dead:80"] = fc
+	fwd.cache["dead:80"] = &connectionSet{conns: []*ForwardConnection{fc}}
 
 	status := fwd.Status()
 	if status.Connections[0].Healthy {
@@ -139,8 +139,8 @@ func TestMetrics_WithCounters(t *testing.T) {
 	connectionsFailedTotal.Inc()
 
 	conn := newMockConnection()
-	fwd.cache["a:80"] = &ForwardConnection{Conn: conn, StartTime: time.Now()}
-	fwd.cache["b:80"] = &ForwardConnection{Conn: conn, StartTime: time.Now()}
+	fwd.cache["a:80"] = &connectionSet{conns: []*ForwardConnection{{Conn: conn, StartTime: time.Now()}}}
+	fwd.cache["b:80"] = &connectionSet{conns: []*ForwardConnection{{Conn: conn, StartTime: time.Now()}}}
 
 	m := fwd.Metrics()
 	if delta := m.TotalRequests - baseline.TotalRequests; delta != 42 {
@@ -280,10 +280,12 @@ func TestControlAPI_Prometheus(t *testing.T) {
 func TestControlAPI_DeleteConnection(t *testing.T) {
 	fwd := newTestPool()
 	conn := newMockConnection()
-	fwd.cache["svc.ns.svc.cluster.local:80"] = &ForwardConnection{
-		Conn:      conn,
-		StartTime: time.Now(),
-	}
+	fwd.cache["svc.ns.svc.cluster.local:80"] = &connectionSet{conns: []*ForwardConnection{
+		{
+			Conn:      conn,
+			StartTime: time.Now(),
+		},
+	}}
 
 	mux := http.NewServeMux()
 	registerControlRoutes(mux, fwd)

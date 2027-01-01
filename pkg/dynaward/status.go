@@ -47,23 +47,27 @@ func (fwd *ForwardPool) Status() PoolStatus {
 	fwd.mut.RLock()
 	defer fwd.mut.RUnlock()
 
-	conns := make([]ConnectionStatus, 0, len(fwd.cache))
-	for hostport, fc := range fwd.cache {
-		age := now.Sub(fc.StartTime)
-		idle := now.Sub(fc.LastUsedAt())
-		conns = append(conns, ConnectionStatus{
-			HostPort:    hostport,
-			Namespace:   fc.Namespace,
-			Service:     fc.ServiceName,
-			ServicePort: fc.ServicePort,
-			Pod:         fc.PodName,
-			PodPort:     fc.PodPort,
-			Age:         age.Round(time.Second).String(),
-			AgeSeconds:  age.Seconds(),
-			Idle:        idle.Round(time.Second).String(),
-			IdleSeconds: idle.Seconds(),
-			Healthy:     fc.IsHealthy(),
-		})
+	var conns []ConnectionStatus
+	totalConns := 0
+	for hostport, cs := range fwd.cache {
+		for _, fc := range cs.conns {
+			age := now.Sub(fc.StartTime)
+			idle := now.Sub(fc.LastUsedAt())
+			conns = append(conns, ConnectionStatus{
+				HostPort:    hostport,
+				Namespace:   fc.Namespace,
+				Service:     fc.ServiceName,
+				ServicePort: fc.ServicePort,
+				Pod:         fc.PodName,
+				PodPort:     fc.PodPort,
+				Age:         age.Round(time.Second).String(),
+				AgeSeconds:  age.Seconds(),
+				Idle:        idle.Round(time.Second).String(),
+				IdleSeconds: idle.Seconds(),
+				Healthy:     fc.IsHealthy(),
+			})
+		}
+		totalConns += cs.len()
 	}
 
 	uptime := now.Sub(fwd.startTime)
@@ -71,7 +75,7 @@ func (fwd *ForwardPool) Status() PoolStatus {
 		ListenAddr:        fwd.listenAddr,
 		Uptime:            uptime.Round(time.Second).String(),
 		UptimeSeconds:     uptime.Seconds(),
-		ActiveConnections: len(fwd.cache),
+		ActiveConnections: totalConns,
 		Connections:       conns,
 		Metrics:           fwd.Metrics(),
 	}
@@ -80,7 +84,10 @@ func (fwd *ForwardPool) Status() PoolStatus {
 // Metrics returns a snapshot of the request and connection counters.
 func (fwd *ForwardPool) Metrics() RequestMetrics {
 	fwd.mut.RLock()
-	active := int64(len(fwd.cache))
+	var active int64
+	for _, cs := range fwd.cache {
+		active += int64(cs.len())
+	}
 	fwd.mut.RUnlock()
 
 	return RequestMetrics{
@@ -100,11 +107,11 @@ func (fwd *ForwardPool) EvictConnection(hostport string) bool {
 	fwd.mut.Lock()
 	defer fwd.mut.Unlock()
 
-	fc, ok := fwd.cache[hostport]
+	cs, ok := fwd.cache[hostport]
 	if !ok {
 		return false
 	}
-	fc.Conn.Close()
+	cs.closeAll()
 	delete(fwd.cache, hostport)
 	return true
 }

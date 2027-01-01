@@ -59,7 +59,10 @@ func registerConnectionsActiveGauge(fwd *ForwardPool) {
 		},
 		func() float64 {
 			fwd.mut.RLock()
-			n := len(fwd.cache)
+			var n int
+			for _, cs := range fwd.cache {
+				n += cs.len()
+			}
 			fwd.mut.RUnlock()
 			return float64(n)
 		},

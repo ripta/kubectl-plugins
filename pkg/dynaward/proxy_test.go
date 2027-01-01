@@ -379,7 +379,7 @@ func newCachedProxyHandler(conn httpstream.Connection, podPort int) *ProxyHandle
 		Logger:     slog.Default(),
 		startTime:  time.Now(),
 		listenAddr: "localhost:3128",
-		cache:      map[string]*ForwardConnection{hostport: fc},
+		cache:      map[string]*connectionSet{hostport: {conns: []*ForwardConnection{fc}}},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
 	}
@@ -434,7 +434,7 @@ func TestServeHTTP_ConnectionForError(t *testing.T) {
 		Logger:     slog.Default(),
 		startTime:  time.Now(),
 		listenAddr: "localhost:3128",
-		cache:      map[string]*ForwardConnection{},
+		cache:      map[string]*connectionSet{},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
 		dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
@@ -509,7 +509,7 @@ func TestServeHTTP_ControlRouting(t *testing.T) {
 			Logger:     slog.Default(),
 			startTime:  time.Now(),
 			listenAddr: "localhost:3128",
-			cache:      map[string]*ForwardConnection{},
+			cache:      map[string]*connectionSet{},
 			inflight:   map[string]*inflightEntry{},
 			ctx:        context.Background(),
 			dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
@@ -563,7 +563,7 @@ func TestServeHTTP_Counters(t *testing.T) {
 			Logger:     slog.Default(),
 			startTime:  time.Now(),
 			listenAddr: "localhost:3128",
-			cache:      map[string]*ForwardConnection{},
+			cache:      map[string]*connectionSet{},
 			inflight:   map[string]*inflightEntry{},
 			ctx:        context.Background(),
 			dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
@@ -812,7 +812,7 @@ func TestServeHTTP_RequestTimeout(t *testing.T) {
 		Logger:     slog.Default(),
 		startTime:  time.Now(),
 		listenAddr: "localhost:3128",
-		cache:      map[string]*ForwardConnection{},
+		cache:      map[string]*connectionSet{},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
 		dialFunc: func(ctx context.Context, _ string) (*ForwardConnection, error) {
@@ -1046,7 +1046,7 @@ func newLoggedCachedProxyHandler(conn httpstream.Connection, podPort int, logger
 		Logger:     logger,
 		startTime:  time.Now(),
 		listenAddr: "localhost:3128",
-		cache:      map[string]*ForwardConnection{hostport: fc},
+		cache:      map[string]*connectionSet{hostport: {conns: []*ForwardConnection{fc}}},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
 	}
@@ -1112,7 +1112,7 @@ func TestAccessLog_ProxyConnectionForError(t *testing.T) {
 		Logger:     logger,
 		startTime:  time.Now(),
 		listenAddr: "localhost:3128",
-		cache:      map[string]*ForwardConnection{},
+		cache:      map[string]*connectionSet{},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
 		dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
@@ -1311,7 +1311,7 @@ func TestAccessLog_ErrorHasStructuredField(t *testing.T) {
 		Logger:     logger,
 		startTime:  time.Now(),
 		listenAddr: "localhost:3128",
-		cache:      map[string]*ForwardConnection{},
+		cache:      map[string]*connectionSet{},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
 		dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
