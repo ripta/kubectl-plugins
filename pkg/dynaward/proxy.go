@@ -156,9 +156,14 @@ func (ph *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ph.Pool.Counters.TotalRequests.Add(1)
-	ph.Pool.Counters.ActiveRequests.Add(1)
-	defer ph.Pool.Counters.ActiveRequests.Add(-1)
+	requestsTotal.Inc()
+	activeRequests.Inc()
+	defer activeRequests.Dec()
+	defer func() {
+		duration := time.Since(ri.startTime).Seconds()
+		requestDuration.Observe(duration)
+		responseSize.Observe(float64(rec.bytesWritten + ri.bytesSent))
+	}()
 
 	ph.Logger.Debug("Received proxy request", "path", r.URL.Path, "host", r.Host, "method", r.Method, "url", r.URL.String())
 
@@ -177,7 +182,7 @@ func (ph *ProxyHandler) serveProxy(rec *responseRecorder, r *http.Request, ctx c
 	fc, err := ph.Pool.ConnectionFor(ctx, r.Host)
 	if err != nil {
 		ri.err = err
-		ph.Pool.Counters.TotalErrors.Add(1)
+		errorsTotal.Inc()
 		statusCode := forwardErrorStatusCode(err)
 		ph.Logger.Error("Proxy connection failed", "error", err, "path", r.URL.Path, "host", r.Host, "status", statusCode)
 		http.Error(rec, err.Error(), statusCode)
@@ -194,7 +199,7 @@ func (ph *ProxyHandler) serveProxy(rec *responseRecorder, r *http.Request, ctx c
 	resp, cleanup, err := ph.roundTrip(ctx, fc, r)
 	if err != nil {
 		ri.err = err
-		ph.Pool.Counters.TotalErrors.Add(1)
+		errorsTotal.Inc()
 		ph.Logger.Error("Round-trip failed", "error", err, "path", r.URL.Path, "host", r.Host)
 		http.Error(rec, err.Error(), http.StatusBadGateway)
 		return
@@ -257,7 +262,7 @@ func (ph *ProxyHandler) serveCONNECT(rec *responseRecorder, r *http.Request, ctx
 	fc, err := ph.Pool.ConnectionFor(ctx, r.Host)
 	if err != nil {
 		ri.err = err
-		ph.Pool.Counters.TotalErrors.Add(1)
+		errorsTotal.Inc()
 		statusCode := forwardErrorStatusCode(err)
 		ph.Logger.Error("CONNECT connection failed", "error", err, "host", r.Host, "status", statusCode)
 		http.Error(rec, err.Error(), statusCode)
@@ -274,7 +279,7 @@ func (ph *ProxyHandler) serveCONNECT(rec *responseRecorder, r *http.Request, ctx
 	sp, err := createStreamPair(fc.Conn, fc.PodPort)
 	if err != nil {
 		ri.err = err
-		ph.Pool.Counters.TotalErrors.Add(1)
+		errorsTotal.Inc()
 		ph.Logger.Error("CONNECT stream pair failed", "error", err, "host", r.Host)
 		http.Error(rec, err.Error(), http.StatusBadGateway)
 		return
@@ -284,7 +289,7 @@ func (ph *ProxyHandler) serveCONNECT(rec *responseRecorder, r *http.Request, ctx
 	hj, ok := rec.ResponseWriter.(http.Hijacker)
 	if !ok {
 		ri.err = fmt.Errorf("hijack not supported")
-		ph.Pool.Counters.TotalErrors.Add(1)
+		errorsTotal.Inc()
 		ph.Logger.Error("CONNECT hijack not supported", "host", r.Host)
 		http.Error(rec, "hijack not supported", http.StatusInternalServerError)
 		return
@@ -293,7 +298,7 @@ func (ph *ProxyHandler) serveCONNECT(rec *responseRecorder, r *http.Request, ctx
 	clientConn, clientBuf, err := hj.Hijack()
 	if err != nil {
 		ri.err = err
-		ph.Pool.Counters.TotalErrors.Add(1)
+		errorsTotal.Inc()
 		ph.Logger.Error("CONNECT hijack failed", "error", err, "host", r.Host)
 		return
 	}

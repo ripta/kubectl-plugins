@@ -76,8 +76,7 @@ type ForwardPool struct {
 	ConnectionTTL     time.Duration
 	AllowedNamespaces []string
 
-	Counters   PoolCounters
-	startTime  time.Time
+	startTime time.Time
 	listenAddr string
 	cache      map[string]*ForwardConnection
 	inflight   map[string]*inflightEntry
@@ -145,7 +144,7 @@ func (fwd *ForwardPool) reapConnections() {
 		if reap {
 			fc.Conn.Close()
 			delete(fwd.cache, hostport)
-			fwd.Counters.ConnectionsReaped.Add(1)
+			connectionsReapedTotal.Inc()
 		}
 	}
 }
@@ -253,25 +252,25 @@ func (fwd *ForwardPool) createWithRetries(ctx context.Context, hostport string) 
 			select {
 			case <-time.After(retryBackoffs[attempt-1]):
 			case <-dialCtx.Done():
-				fwd.Counters.ConnectionsFailed.Add(1)
+				connectionsFailedTotal.Inc()
 				return nil, lastErr
 			}
 		}
 
 		conn, err := dial(dialCtx, hostport)
 		if err == nil {
-			fwd.Counters.ConnectionsCreated.Add(1)
+			connectionsCreatedTotal.Inc()
 			return conn, nil
 		}
 
 		lastErr = err
 		if !isRetryableError(err) {
-			fwd.Counters.ConnectionsFailed.Add(1)
+			connectionsFailedTotal.Inc()
 			return nil, err
 		}
 	}
 
-	fwd.Counters.ConnectionsFailed.Add(1)
+	connectionsFailedTotal.Inc()
 	return nil, lastErr
 }
 

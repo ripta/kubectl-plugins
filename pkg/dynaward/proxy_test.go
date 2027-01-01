@@ -540,18 +540,21 @@ func TestServeHTTP_Counters(t *testing.T) {
 		conn := newStreamingMockConnection(proxyStreamCreateFn(httpResponse(200, "ok")))
 		ph := newCachedProxyHandler(conn, 8080)
 
+		baseline := ph.Pool.Metrics()
+
 		req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
 		w := httptest.NewRecorder()
 		ph.ServeHTTP(w, req)
 
-		if got := ph.Pool.Counters.TotalRequests.Load(); got != 1 {
-			t.Errorf("TotalRequests = %d, want 1", got)
+		after := ph.Pool.Metrics()
+		if delta := after.TotalRequests - baseline.TotalRequests; delta != 1 {
+			t.Errorf("TotalRequests delta = %d, want 1", delta)
 		}
-		if got := ph.Pool.Counters.ActiveRequests.Load(); got != 0 {
-			t.Errorf("ActiveRequests = %d, want 0 after request completes", got)
+		if after.ActiveRequests != baseline.ActiveRequests {
+			t.Errorf("ActiveRequests delta = %d, want 0 after request completes", after.ActiveRequests-baseline.ActiveRequests)
 		}
-		if got := ph.Pool.Counters.TotalErrors.Load(); got != 0 {
-			t.Errorf("TotalErrors = %d, want 0", got)
+		if delta := after.TotalErrors - baseline.TotalErrors; delta != 0 {
+			t.Errorf("TotalErrors delta = %d, want 0", delta)
 		}
 	})
 
@@ -569,21 +572,24 @@ func TestServeHTTP_Counters(t *testing.T) {
 		}
 
 		ph := &ProxyHandler{
-			Pool:       pool,
-			Logger:     slog.Default(),
-			ControlMux: http.NewServeMux(),
+			Pool:        pool,
+			Logger:      slog.Default(),
+			ControlMux:  http.NewServeMux(),
 			ControlAddr: "localhost:3128",
 		}
+
+		baseline := ph.Pool.Metrics()
 
 		req := httptest.NewRequest("GET", "http://svc.ns.svc.cluster.local:8080/test", nil)
 		w := httptest.NewRecorder()
 		ph.ServeHTTP(w, req)
 
-		if got := ph.Pool.Counters.TotalRequests.Load(); got != 1 {
-			t.Errorf("TotalRequests = %d, want 1", got)
+		after := ph.Pool.Metrics()
+		if delta := after.TotalRequests - baseline.TotalRequests; delta != 1 {
+			t.Errorf("TotalRequests delta = %d, want 1", delta)
 		}
-		if got := ph.Pool.Counters.TotalErrors.Load(); got != 1 {
-			t.Errorf("TotalErrors = %d, want 1", got)
+		if delta := after.TotalErrors - baseline.TotalErrors; delta != 1 {
+			t.Errorf("TotalErrors delta = %d, want 1", delta)
 		}
 	})
 
@@ -600,12 +606,15 @@ func TestServeHTTP_Counters(t *testing.T) {
 			ControlEnabled: true,
 		}
 
+		baseline := ph.Pool.Metrics()
+
 		req := httptest.NewRequest("GET", "http://localhost:3128/api/v1/status", nil)
 		w := httptest.NewRecorder()
 		ph.ServeHTTP(w, req)
 
-		if got := ph.Pool.Counters.TotalRequests.Load(); got != 0 {
-			t.Errorf("TotalRequests = %d, want 0 for control request", got)
+		after := ph.Pool.Metrics()
+		if delta := after.TotalRequests - baseline.TotalRequests; delta != 0 {
+			t.Errorf("TotalRequests delta = %d, want 0 for control request", delta)
 		}
 	})
 }

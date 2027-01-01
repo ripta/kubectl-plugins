@@ -105,48 +105,64 @@ func TestMetrics_EmptyPool(t *testing.T) {
 	fwd := newTestPool()
 	m := fwd.Metrics()
 
-	if m.TotalRequests != 0 || m.TotalErrors != 0 || m.ActiveRequests != 0 {
-		t.Errorf("expected all zeros, got %+v", m)
-	}
+	// ConnectionsActive is derived from len(cache), so it is always absolute.
 	if m.ConnectionsActive != 0 {
 		t.Errorf("ConnectionsActive = %d, want 0", m.ConnectionsActive)
+	}
+	// ActiveRequests gauge should equal zero when no requests are in flight.
+	// Other counters accumulate across tests, so we only check the gauge.
+	if m.ActiveRequests != 0 {
+		t.Errorf("ActiveRequests = %d, want 0", m.ActiveRequests)
 	}
 }
 
 func TestMetrics_WithCounters(t *testing.T) {
 	fwd := newTestPool()
-	fwd.Counters.TotalRequests.Store(42)
-	fwd.Counters.TotalErrors.Store(3)
-	fwd.Counters.ActiveRequests.Store(2)
-	fwd.Counters.ConnectionsCreated.Store(10)
-	fwd.Counters.ConnectionsReaped.Store(5)
-	fwd.Counters.ConnectionsFailed.Store(1)
+
+	baseline := fwd.Metrics()
+
+	// Increment each collector by a known amount.
+	for range 42 {
+		requestsTotal.Inc()
+	}
+	for range 3 {
+		errorsTotal.Inc()
+	}
+	activeRequests.Add(2)
+	defer activeRequests.Add(-2)
+	for range 10 {
+		connectionsCreatedTotal.Inc()
+	}
+	for range 5 {
+		connectionsReapedTotal.Inc()
+	}
+	connectionsFailedTotal.Inc()
 
 	conn := newMockConnection()
 	fwd.cache["a:80"] = &ForwardConnection{Conn: conn, StartTime: time.Now()}
 	fwd.cache["b:80"] = &ForwardConnection{Conn: conn, StartTime: time.Now()}
 
 	m := fwd.Metrics()
-	if m.TotalRequests != 42 {
-		t.Errorf("TotalRequests = %d, want 42", m.TotalRequests)
+	if delta := m.TotalRequests - baseline.TotalRequests; delta != 42 {
+		t.Errorf("TotalRequests delta = %d, want 42", delta)
 	}
-	if m.TotalErrors != 3 {
-		t.Errorf("TotalErrors = %d, want 3", m.TotalErrors)
+	if delta := m.TotalErrors - baseline.TotalErrors; delta != 3 {
+		t.Errorf("TotalErrors delta = %d, want 3", delta)
 	}
-	if m.ActiveRequests != 2 {
-		t.Errorf("ActiveRequests = %d, want 2", m.ActiveRequests)
+	if delta := m.ActiveRequests - baseline.ActiveRequests; delta != 2 {
+		t.Errorf("ActiveRequests delta = %d, want 2", delta)
 	}
 	if m.ConnectionsActive != 2 {
 		t.Errorf("ConnectionsActive = %d, want 2", m.ConnectionsActive)
 	}
-	if m.ConnectionsCreated != 10 {
-		t.Errorf("ConnectionsCreated = %d, want 10", m.ConnectionsCreated)
+	if delta := m.ConnectionsCreated - baseline.ConnectionsCreated; delta != 10 {
+		t.Errorf("ConnectionsCreated delta = %d, want 10", delta)
 	}
-	if m.ConnectionsReaped != 5 {
-		t.Errorf("ConnectionsReaped = %d, want 5", m.ConnectionsReaped)
+	if delta := m.ConnectionsReaped - baseline.ConnectionsReaped; delta != 5 {
+		t.Errorf("ConnectionsReaped delta = %d, want 5", delta)
 	}
-	if m.ConnectionsFailed != 1 {
-		t.Errorf("ConnectionsFailed = %d, want 1", m.ConnectionsFailed)
+	if delta := m.ConnectionsFailed - baseline.ConnectionsFailed; delta != 1 {
+		t.Errorf("ConnectionsFailed delta = %d, want 1", delta)
 	}
 }
 
@@ -201,10 +217,15 @@ func TestControlAPI_Connections(t *testing.T) {
 
 func TestControlAPI_Metrics(t *testing.T) {
 	fwd := newTestPool()
-	fwd.Counters.TotalRequests.Store(7)
 
 	mux := http.NewServeMux()
 	registerControlRoutes(mux, fwd)
+
+	// Record baseline, then increment.
+	baseline := fwd.Metrics()
+	for range 7 {
+		requestsTotal.Inc()
+	}
 
 	req := httptest.NewRequest("GET", "/api/v1/metrics", nil)
 	w := httptest.NewRecorder()
@@ -218,15 +239,14 @@ func TestControlAPI_Metrics(t *testing.T) {
 	if err := json.NewDecoder(w.Body).Decode(&m); err != nil {
 		t.Fatalf("JSON decode error: %v", err)
 	}
-	if m.TotalRequests != 7 {
-		t.Errorf("TotalRequests = %d, want 7", m.TotalRequests)
+	if delta := m.TotalRequests - baseline.TotalRequests; delta != 7 {
+		t.Errorf("TotalRequests delta = %d, want 7", delta)
 	}
 }
 
 func TestControlAPI_Prometheus(t *testing.T) {
 	fwd := newTestPool()
-	fwd.Counters.TotalRequests.Store(99)
-	fwd.Counters.TotalErrors.Store(5)
+	registerConnectionsActiveGauge(fwd)
 
 	mux := http.NewServeMux()
 	registerControlRoutes(mux, fwd)
@@ -240,14 +260,20 @@ func TestControlAPI_Prometheus(t *testing.T) {
 	}
 
 	body := w.Body.String()
-	if !strings.Contains(body, "dynaward_requests_total 99") {
-		t.Errorf("missing dynaward_requests_total 99 in body")
-	}
-	if !strings.Contains(body, "dynaward_errors_total 5") {
-		t.Errorf("missing dynaward_errors_total 5 in body")
-	}
-	if !strings.Contains(body, "# TYPE dynaward_requests_total counter") {
-		t.Errorf("missing TYPE header for dynaward_requests_total")
+	for _, name := range []string{
+		"dynaward_requests_total",
+		"dynaward_errors_total",
+		"dynaward_active_requests",
+		"dynaward_connections_active",
+		"dynaward_connections_created_total",
+		"dynaward_connections_reaped_total",
+		"dynaward_connections_failed_total",
+		"dynaward_request_duration_seconds",
+		"dynaward_response_size_bytes",
+	} {
+		if !strings.Contains(body, "# TYPE "+name) {
+			t.Errorf("missing TYPE header for %s", name)
+		}
 	}
 }
 

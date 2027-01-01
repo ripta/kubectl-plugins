@@ -98,6 +98,7 @@ func (o *Options) wrapServe(ctx context.Context, logger *slog.Logger, f cmdutil.
 		inflight:          map[string]*inflightEntry{},
 		ctx:               ctx,
 	}
+	registerConnectionsActiveGauge(fwd)
 	go fwd.StartReaper()
 
 	ctrl := http.NewServeMux()
