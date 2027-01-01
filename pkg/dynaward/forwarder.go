@@ -2,6 +2,7 @@ package dynaward
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -84,7 +85,7 @@ type ForwardPool struct {
 	inflight   map[string]*inflightEntry
 	mut        sync.RWMutex
 	ctx        context.Context
-	dialFunc   func(ctx context.Context, hostport string) (*ForwardConnection, error)
+	dialFunc   func(ctx context.Context, hostport string, exclude []string) (*ForwardConnection, error)
 }
 
 type forwardPoolContextKey struct{}
@@ -221,7 +222,7 @@ func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*Fo
 		fwd.mut.Unlock()
 
 		fwd.Logger.Debug("Creating new connection", "host:port", hostport)
-		newConn, err := fwd.createWithRetries(ctx, hostport)
+		newConn, err := fwd.createWithRetries(ctx, hostport, nil)
 
 		// Re-acquire lock for brief map updates
 		fwd.mut.Lock()
@@ -249,9 +250,15 @@ func (fwd *ForwardPool) ConnectionFor(ctx context.Context, hostport string) (*Fo
 	}
 }
 
+// errPodsExhausted reports that every eligible pod was excluded. A service with
+// fewer pods than the connection limit hits this in normal use, so it does not
+// count as a failed connection.
+var errPodsExhausted = errors.New("no eligible pods left outside the connection set")
+
 // createWithRetries attempts to create a new connection for the given hostport,
-// retrying transient (5xx) failures with exponential backoff.
-func (fwd *ForwardPool) createWithRetries(ctx context.Context, hostport string) (*ForwardConnection, error) {
+// retrying transient (5xx) failures with exponential backoff. Pods with UIDs in
+// exclude are never chosen.
+func (fwd *ForwardPool) createWithRetries(ctx context.Context, hostport string, exclude []string) (*ForwardConnection, error) {
 	dialCtx := ctx
 	if fwd.ConnectTimeout > 0 {
 		var cancel context.CancelFunc
@@ -277,10 +284,13 @@ func (fwd *ForwardPool) createWithRetries(ctx context.Context, hostport string) 
 			}
 		}
 
-		conn, err := dial(dialCtx, hostport)
+		conn, err := dial(dialCtx, hostport, exclude)
 		if err == nil {
 			connectionsCreatedTotal.Inc()
 			return conn, nil
+		}
+		if errors.Is(err, errPodsExhausted) {
+			return nil, err
 		}
 
 		lastErr = err
@@ -326,6 +336,7 @@ func (fwd *ForwardPool) expandConnectionSet(hostport string, maxConns int) {
 			fwd.mut.RUnlock()
 			return
 		}
+		held := cs.podUIDs()
 		fwd.mut.RUnlock()
 
 		// Check context before creating.
@@ -335,7 +346,11 @@ func (fwd *ForwardPool) expandConnectionSet(hostport string, maxConns int) {
 		default:
 		}
 
-		newConn, err := fwd.createWithRetries(fwd.ctx, hostport)
+		newConn, err := fwd.createWithRetries(fwd.ctx, hostport, held)
+		if errors.Is(err, errPodsExhausted) {
+			fwd.Logger.Debug("No more pods to expand to", "host:port", hostport, "set_size", len(held))
+			return
+		}
 		if err != nil {
 			fwd.Logger.Debug("Background expansion failed", "host:port", hostport, "error", err)
 			return
@@ -360,10 +375,11 @@ func (fwd *ForwardPool) expandConnectionSet(hostport string, maxConns int) {
 		}
 
 		cs.add(newConn)
+		size := cs.len()
 		go fwd.monitorConnection(hostport, newConn)
 		fwd.mut.Unlock()
 
-		fwd.Logger.Debug("Expanded connection set", "host:port", hostport, "pod", newConn.PodName, "set_size", cs.len())
+		fwd.Logger.Debug("Expanded connection set", "host:port", hostport, "pod", newConn.PodName, "set_size", size)
 	}
 }
 
@@ -376,8 +392,9 @@ func (fwd *ForwardPool) isNamespaceAllowed(ns string) bool {
 	return slices.Contains(fwd.AllowedNamespaces, ns)
 }
 
-// newConnectionFor creates a new forwarding connection for a specific hostport.
-func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (*ForwardConnection, error) {
+// newConnectionFor creates a new forwarding connection for a specific hostport,
+// to a pod whose UID is not in exclude.
+func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string, exclude []string) (*ForwardConnection, error) {
 	svcName, nsName, portStr, err := parseHost(hostport)
 	if err != nil {
 		return nil, NewForwardError(http.StatusBadRequest, "malformed host", err)
@@ -424,8 +441,11 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 		return nil, NewForwardError(http.StatusBadGateway, "cannot list pods", err)
 	}
 
-	targetPods := selectPods(pl.Items, 1, nil, fwd.Logger)
+	targetPods := selectPods(pl.Items, 1, exclude, fwd.Logger)
 	if len(targetPods) == 0 {
+		if len(exclude) > 0 {
+			return nil, errPodsExhausted
+		}
 		return nil, NewForwardError(http.StatusServiceUnavailable,
 			fmt.Sprintf("no healthy pod matching selector %q", listOpts.LabelSelector), nil)
 	}
@@ -469,24 +489,30 @@ func (fwd *ForwardPool) newConnectionFor(ctx context.Context, hostport string) (
 }
 
 // selectPods picks up to count pods from the list, preferring Running+Ready
-// pods. Pods with UIDs in exclude are skipped. Candidates are shuffled for
-// cross-proxy diversity. Returns nil if no eligible pods remain.
+// pods. It falls back to unready pods only when no pod is ready, and an excluded
+// ready pod still counts as ready. Pods with UIDs in exclude are skipped.
+// Candidates are shuffled for cross-proxy diversity. Returns nil if no eligible
+// pods remain.
 func selectPods(pods []corev1.Pod, count int, exclude []string, logger *slog.Logger) []*corev1.Pod {
 	excludeSet := make(map[string]struct{}, len(exclude))
 	for _, uid := range exclude {
 		excludeSet[uid] = struct{}{}
 	}
 
+	anyReady := false
 	var ready, running []*corev1.Pod
 	for i := range pods {
 		p := &pods[i]
+		podReady := isPodReady(p)
+		anyReady = anyReady || podReady
+
 		if _, excluded := excludeSet[string(p.UID)]; excluded {
 			continue
 		}
 		if p.Status.Phase != corev1.PodRunning {
 			continue
 		}
-		if isPodReady(p) {
+		if podReady {
 			ready = append(ready, p)
 		} else {
 			running = append(running, p)
@@ -494,7 +520,7 @@ func selectPods(pods []corev1.Pod, count int, exclude []string, logger *slog.Log
 	}
 
 	candidates := ready
-	if len(candidates) == 0 {
+	if !anyReady {
 		candidates = running
 		if len(candidates) > 0 {
 			logger.Warn("No ready pods found, falling back to running pods")

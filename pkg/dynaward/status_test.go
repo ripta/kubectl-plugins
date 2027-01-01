@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -82,6 +84,51 @@ func TestStatus_PopulatedPool(t *testing.T) {
 	}
 	if c.AgeSeconds < 119 {
 		t.Errorf("AgeSeconds = %f, expected ~120", c.AgeSeconds)
+	}
+}
+
+// writerQueuingConnection queues a writer on the pool lock the first time its
+// health is checked, which Status does while it holds the read lock.
+type writerQueuingConnection struct {
+	*mockConnection
+	once       sync.Once
+	queueWrite func()
+}
+
+func (c *writerQueuingConnection) CloseChan() <-chan bool {
+	c.once.Do(c.queueWrite)
+	return c.mockConnection.CloseChan()
+}
+
+// A reader that takes the pool lock twice deadlocks once a writer queues
+// between the two. The timeout only bounds a deadlocked run.
+func TestStatus_WriterQueuedDuringRead(t *testing.T) {
+	fwd := newTestPool()
+	conn := &writerQueuingConnection{mockConnection: newMockConnection()}
+	conn.queueWrite = func() {
+		go fwd.EvictConnection("absent.ns.svc.cluster.local:80")
+
+		// TryRLock fails only once the writer is waiting for the lock.
+		for fwd.mut.TryRLock() {
+			fwd.mut.RUnlock()
+			runtime.Gosched()
+		}
+	}
+
+	cs := &connectionSet{}
+	cs.add(&ForwardConnection{Conn: conn, StartTime: time.Now()})
+	fwd.cache["mysvc.myns.svc.cluster.local:80"] = cs
+
+	done := make(chan PoolStatus, 1)
+	go func() { done <- fwd.Status() }()
+
+	select {
+	case status := <-done:
+		if status.Metrics.ConnectionsActive != 1 {
+			t.Errorf("ConnectionsActive = %d, want 1", status.Metrics.ConnectionsActive)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Status deadlocked with a queued writer")
 	}
 }
 

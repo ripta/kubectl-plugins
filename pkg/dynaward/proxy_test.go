@@ -437,7 +437,7 @@ func TestServeHTTP_ConnectionForError(t *testing.T) {
 		cache:      map[string]*connectionSet{},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
-		dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
+		dialFunc: func(_ context.Context, _ string, _ []string) (*ForwardConnection, error) {
 			return nil, NewForwardError(http.StatusNotFound, "service not found", nil)
 		},
 	}
@@ -512,7 +512,7 @@ func TestServeHTTP_ControlRouting(t *testing.T) {
 			cache:      map[string]*connectionSet{},
 			inflight:   map[string]*inflightEntry{},
 			ctx:        context.Background(),
-			dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
+			dialFunc: func(_ context.Context, _ string, _ []string) (*ForwardConnection, error) {
 				return nil, NewForwardError(http.StatusBadRequest, "bad host", nil)
 			},
 		}
@@ -566,7 +566,7 @@ func TestServeHTTP_Counters(t *testing.T) {
 			cache:      map[string]*connectionSet{},
 			inflight:   map[string]*inflightEntry{},
 			ctx:        context.Background(),
-			dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
+			dialFunc: func(_ context.Context, _ string, _ []string) (*ForwardConnection, error) {
 				return nil, NewForwardError(http.StatusNotFound, "not found", nil)
 			},
 		}
@@ -815,7 +815,7 @@ func TestServeHTTP_RequestTimeout(t *testing.T) {
 		cache:      map[string]*connectionSet{},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
-		dialFunc: func(ctx context.Context, _ string) (*ForwardConnection, error) {
+		dialFunc: func(ctx context.Context, _ string, _ []string) (*ForwardConnection, error) {
 			select {
 			case <-ctx.Done():
 				return nil, NewForwardError(http.StatusBadGateway, "dial timeout", ctx.Err())
@@ -1115,7 +1115,7 @@ func TestAccessLog_ProxyConnectionForError(t *testing.T) {
 		cache:      map[string]*connectionSet{},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
-		dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
+		dialFunc: func(_ context.Context, _ string, _ []string) (*ForwardConnection, error) {
 			return nil, NewForwardError(http.StatusNotFound, "service not found", nil)
 		},
 	}
@@ -1314,7 +1314,7 @@ func TestAccessLog_ErrorHasStructuredField(t *testing.T) {
 		cache:      map[string]*connectionSet{},
 		inflight:   map[string]*inflightEntry{},
 		ctx:        context.Background(),
-		dialFunc: func(_ context.Context, _ string) (*ForwardConnection, error) {
+		dialFunc: func(_ context.Context, _ string, _ []string) (*ForwardConnection, error) {
 			return nil, NewForwardError(http.StatusNotFound, "service not found", nil)
 		},
 	}

@@ -77,24 +77,30 @@ func (fwd *ForwardPool) Status() PoolStatus {
 		UptimeSeconds:     uptime.Seconds(),
 		ActiveConnections: totalConns,
 		Connections:       conns,
-		Metrics:           fwd.Metrics(),
+		Metrics:           requestMetrics(totalConns),
 	}
 }
 
 // Metrics returns a snapshot of the request and connection counters.
 func (fwd *ForwardPool) Metrics() RequestMetrics {
 	fwd.mut.RLock()
-	var active int64
+	active := 0
 	for _, cs := range fwd.cache {
-		active += int64(cs.len())
+		active += cs.len()
 	}
 	fwd.mut.RUnlock()
 
+	return requestMetrics(active)
+}
+
+// requestMetrics reads the counters without taking the pool lock, so callers
+// that already hold it can use it. Locking twice deadlocks with a queued writer.
+func requestMetrics(active int) RequestMetrics {
 	return RequestMetrics{
 		TotalRequests:      int64(counterValue(requestsTotal)),
 		TotalErrors:        int64(counterValue(errorsTotal)),
 		ActiveRequests:     int64(gaugeValue(activeRequests)),
-		ConnectionsActive:  active,
+		ConnectionsActive:  int64(active),
 		ConnectionsCreated: int64(counterValue(connectionsCreatedTotal)),
 		ConnectionsReaped:  int64(counterValue(connectionsReapedTotal)),
 		ConnectionsFailed:  int64(counterValue(connectionsFailedTotal)),

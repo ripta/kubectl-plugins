@@ -510,7 +510,7 @@ func TestForwardPool_EvictConnection(t *testing.T) {
 	})
 }
 
-func newTestPoolWithDial(dial func(ctx context.Context, hostport string) (*ForwardConnection, error)) *ForwardPool {
+func newTestPoolWithDial(dial func(ctx context.Context, hostport string, exclude []string) (*ForwardConnection, error)) *ForwardPool {
 	return &ForwardPool{
 		Logger:   slog.Default(),
 		cache:    map[string]*connectionSet{},
@@ -522,7 +522,7 @@ func newTestPoolWithDial(dial func(ctx context.Context, hostport string) (*Forwa
 
 func TestConnectionFor_SameHostportCoalescing(t *testing.T) {
 	var callCount atomic.Int32
-	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+	dial := func(ctx context.Context, hostport string, _ []string) (*ForwardConnection, error) {
 		callCount.Add(1)
 		// simulate slow creation
 		time.Sleep(50 * time.Millisecond)
@@ -570,7 +570,7 @@ func TestConnectionFor_DifferentHostportParallelism(t *testing.T) {
 	startedA := make(chan struct{})
 	startedB := make(chan struct{})
 
-	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+	dial := func(ctx context.Context, hostport string, _ []string) (*ForwardConnection, error) {
 		switch hostport {
 		case "a.ns.svc.cluster.local:80":
 			close(startedA)
@@ -629,7 +629,7 @@ func TestConnectionFor_DifferentHostportParallelism(t *testing.T) {
 
 func TestConnectionFor_NonRetryableErrorPropagation(t *testing.T) {
 	var callCount atomic.Int32
-	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+	dial := func(ctx context.Context, hostport string, _ []string) (*ForwardConnection, error) {
 		callCount.Add(1)
 		time.Sleep(50 * time.Millisecond)
 		return nil, NewForwardError(http.StatusNotFound, "service not found", nil)
@@ -667,7 +667,7 @@ func TestConnectionFor_NonRetryableErrorPropagation(t *testing.T) {
 
 func TestConnectionFor_RetryableErrorReCreation(t *testing.T) {
 	var callCount atomic.Int32
-	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+	dial := func(ctx context.Context, hostport string, _ []string) (*ForwardConnection, error) {
 		n := callCount.Add(1)
 		if n == 1 {
 			time.Sleep(50 * time.Millisecond)
@@ -716,7 +716,7 @@ func TestConnectionFor_RetryableErrorReCreation(t *testing.T) {
 }
 
 func TestConnectionFor_ContextCancellation(t *testing.T) {
-	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+	dial := func(ctx context.Context, hostport string, _ []string) (*ForwardConnection, error) {
 		<-ctx.Done()
 		return nil, NewForwardError(http.StatusBadGateway, "context cancelled", ctx.Err())
 	}
@@ -794,7 +794,7 @@ func TestConnectionFor_RoundRobin(t *testing.T) {
 
 func TestConnectionFor_BackgroundExpansion(t *testing.T) {
 	var callCount atomic.Int32
-	dial := func(ctx context.Context, hostport string) (*ForwardConnection, error) {
+	dial := func(ctx context.Context, hostport string, _ []string) (*ForwardConnection, error) {
 		n := callCount.Add(1)
 		return &ForwardConnection{
 			Conn:      newMockConnection(),
