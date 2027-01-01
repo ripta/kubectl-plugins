@@ -9,6 +9,7 @@ steps:
       - bash
       - -c
       - |
+        set -e
         go test ./...
         make hyper
 
